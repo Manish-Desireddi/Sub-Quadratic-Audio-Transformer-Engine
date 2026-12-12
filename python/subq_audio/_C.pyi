@@ -16,7 +16,8 @@ def get_device_info() -> Dict[str, Any]:
             - 'backend': str ('CUDA', 'HIP', or 'CPU')
             - 'architecture': str ('SM 8.0', 'gfx1100', 'Host', etc.)
             - 'memory_size': int (Total VRAM bytes, 0 for CPU)
-            - 'bfloat16_supported': bool
+            - 'bfloat16_supported': bool (hardware capability only)
+            - 'compute_precision': str (always 'FP32')
     """
     ...
 
@@ -58,9 +59,15 @@ class SubQEngine:
         K: npt.NDArray[np.float32],
         V: npt.NDArray[np.float32],
         decay_factor: float = 0.99,
+        state: npt.NDArray[np.float32] | None = None,
+        num_heads: int = 1,
+        head_decay: npt.NDArray[np.float32] | None = None,
     ) -> npt.NDArray[np.float32]:
         """
         Execute forward causal linear associative scan on CPU NumPy arrays.
+
+        `state` [Batch * num_heads, head_dim, head_dim] (float32, C-contiguous) is the initial
+        recurrence state and is updated in place; `head_decay` [num_heads] overrides decay_factor.
         
         Args:
             Q: Query tensor array [Batch, SeqLen, DModel], float32.
@@ -83,6 +90,9 @@ class SubQEngine:
         seq_len: int,
         d_model: int,
         decay_factor: float = 0.99,
+        state_ptr: int = 0,
+        num_heads: int = 1,
+        head_decay_ptr: int = 0,
     ) -> None:
         """
         Zero-copy device pointer forward pass for PyTorch GPU CUDA/HIP tensors.

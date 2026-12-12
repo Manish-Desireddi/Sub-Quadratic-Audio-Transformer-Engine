@@ -5,6 +5,34 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- Explicit recurrence state in the C++ engine and Python bindings (`state`, `num_heads`, `head_decay`), so a stream can be processed in chunks with the state carried across them.
+- Chunk-parallel CUDA/HIP forward scan; 4096-token chunk at d_model 256 went from 138 ms to 2.1 ms on an RTX 4050.
+- Segmented no-grad inference in the torch layer and `SubQAudioModel.stream` / `SubQAudioForCausalLM.stream` with bounded activation memory.
+- `SUBQ_CUDA_ARCHITECTURES` CMake variable for builds without a GPU present.
+- Architecture decision records in `docs/adr/`, libFuzzer targets for the safetensors loader and packet decoder, an ASan/UBSan CI job, a Windows C++ CI job.
+- `tests/test_docs_consistency.py`, guarding README, CONTRIBUTING, CI and packaging claims.
+- `test` and `hf` extras.
+
+### Changed
+- The CLI zeroes the recurrence state before the first chunk and rejects `--seq-len` above 16384 with an error message. Worker-thread failures report a message and exit with status 1 instead of terminating the process.
+- A second cached-decoding step on a surgered Hugging Face model raises `NotImplementedError` instead of silently restarting from zero state.
+- `--weights` and `load_weights` validate the file and report that it is not used by the kernels.
+- CI: least-privilege permissions, job timeouts, concurrency, Python 3.10 and 3.12, actions pinned by commit; wheels build on `master`, are smoke-tested and an sdist is built.
+- Documentation rewritten from measurements; the Metal backend, the constant-memory-regardless-of-context claim and the old benchmark table were removed because the code does not support them.
+
+### Fixed
+- GIL held during compute in the bindings.
+- Distillation trainer: per-token KD loss, layer pairing by name, hook buffers cleared.
+- `tests/download_audio.py` exits nonzero when the download fails.
+- `tests/test_version_consistency.py` no longer needs `tomllib` (Python 3.10).
+
+### Removed
+- `setup.py` and `UPDATE_DRAFT.md`.
+- `0xDEADBEEF` as a recognised foreign magic number.
+
 ## [v1.0.1]
 
 ### Added

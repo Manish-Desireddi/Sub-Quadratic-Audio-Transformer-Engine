@@ -9,6 +9,23 @@
 #include "arena.hpp"
 #include <cstdint>
 
+namespace {
+
+// Arena memory lives on the device in CUDA/HIP builds, so the host must not
+// dereference it; these go through the backend memset/memcpy (plain host
+// operations in CPU builds).
+void device_fill(void* ptr, int value, size_t bytes) {
+    CHECK_GPU_ERROR(gpuMemset(ptr, value, bytes));
+}
+
+uint8_t device_peek(const uint8_t* ptr) {
+    uint8_t value = 0;
+    CHECK_GPU_ERROR(gpuMemcpy(&value, ptr, 1, gpuMemcpyDeviceToHost));
+    return value;
+}
+
+} // namespace
+
 TEST_CASE("MemoryArena initialization and basic allocation", "[MemoryArena]") {
     size_t one_mb = 1024 * 1024;
     MemoryArena arena(one_mb);
@@ -150,13 +167,13 @@ TEST_CASE("MemoryArena exhaustive alignment boundaries stress test", "[MemoryAre
         prev_offset = cur_offset;
 
         // Verify write and read integrity at boundaries
-        ptr[0] = static_cast<uint8_t>(sz & 0xFF);
+        device_fill(ptr, static_cast<int>(sz & 0xFF), 1);
         if (sz > 1) {
-            ptr[sz - 1] = static_cast<uint8_t>((sz * 3) & 0xFF);
+            device_fill(ptr + sz - 1, static_cast<int>((sz * 3) & 0xFF), 1);
         }
-        REQUIRE(ptr[0] == static_cast<uint8_t>(sz & 0xFF));
+        REQUIRE(device_peek(ptr) == static_cast<uint8_t>(sz & 0xFF));
         if (sz > 1) {
-            REQUIRE(ptr[sz - 1] == static_cast<uint8_t>((sz * 3) & 0xFF));
+            REQUIRE(device_peek(ptr + sz - 1) == static_cast<uint8_t>((sz * 3) & 0xFF));
         }
     }
 }
@@ -168,7 +185,7 @@ TEST_CASE("MemoryArena 2,000-iteration checkpoint and rewind stress test", "[Mem
     // Initial persistent state allocation
     uint8_t* persistent_state = arena.allocate(4096);
     REQUIRE(persistent_state != nullptr);
-    std::memset(persistent_state, 0xAB, 4096);
+    device_fill(persistent_state, 0xAB, 4096);
 
     const size_t checkpoint_offset = arena.get_offset();
     REQUIRE(checkpoint_offset == 4096);
@@ -193,16 +210,16 @@ TEST_CASE("MemoryArena 2,000-iteration checkpoint and rewind stress test", "[Mem
 
         // Fill transient buffer with deterministic pattern based on iter
         uint8_t pattern = static_cast<uint8_t>((iter & 0x7F) + 1);
-        std::memset(transient_ptr, pattern, transient_size);
+        device_fill(transient_ptr, pattern, transient_size);
 
         // Verify transient memory content integrity
-        REQUIRE(transient_ptr[0] == pattern);
-        REQUIRE(transient_ptr[transient_size / 2] == pattern);
-        REQUIRE(transient_ptr[transient_size - 1] == pattern);
+        REQUIRE(device_peek(transient_ptr) == pattern);
+        REQUIRE(device_peek(transient_ptr + transient_size / 2) == pattern);
+        REQUIRE(device_peek(transient_ptr + transient_size - 1) == pattern);
 
         // Verify persistent state was NOT corrupted
-        REQUIRE(persistent_state[0] == static_cast<uint8_t>(0xAB));
-        REQUIRE(persistent_state[4095] == static_cast<uint8_t>(0xAB));
+        REQUIRE(device_peek(persistent_state) == static_cast<uint8_t>(0xAB));
+        REQUIRE(device_peek(persistent_state + 4095) == static_cast<uint8_t>(0xAB));
 
         // Rewind back to checkpoint
         arena.set_offset(checkpoint_offset);

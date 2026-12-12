@@ -27,7 +27,6 @@ __pycache__/
 *.suo
 *.user
 rules
-.gitignore
 
 # Model Weights & Vector Indices (Heavy Files)
 *.safetensors
@@ -58,3 +57,10 @@ env/
 
 # Bundle XMLs
 repomix-output*.xml
+
+# AI assistant workspaces and artifacts
+.claude/
+.agents/
+.agent/
+.antigravity/
+.gemini/

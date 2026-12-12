@@ -408,7 +408,9 @@ def test_llama_gqa_surgery_and_padding_invariance():
     res = bypassed_llama(input_ids=input_ids)
     assert res.logits.shape == (1, 3, 128)
 
-    gen = bypassed_llama.generate(input_ids, max_new_tokens=3)
+    # A Hugging Face Cache cannot hold SubQ state, so cached decoding is refused (see
+    # test_cached_generation_on_surgered_hf_model_fails_loudly); uncached generation works.
+    gen = bypassed_llama.generate(input_ids, max_new_tokens=3, use_cache=False)
     assert gen.shape == (1, 6)
 
 

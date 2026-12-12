@@ -7,7 +7,8 @@
 
 #include "engine.hpp"
 
-Engine::Engine(MemoryArena& arena) : arena_(arena) {}
+// The arena parameter is kept for source compatibility; the engine owns no memory.
+Engine::Engine(MemoryArena&) {}
 
 void Engine::forward(AttentionContext& ctx) {
     run_attention_forward(ctx);

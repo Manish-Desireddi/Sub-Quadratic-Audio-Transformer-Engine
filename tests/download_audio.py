@@ -1,4 +1,5 @@
 import os
+import sys
 import urllib.request
 
 url = "https://www.voiptroubleshooter.com/open_speech/american/OSR_us_000_0010_8k.wav"
@@ -16,4 +17,5 @@ else:
             f.write(resp.read())
         print(f"Successfully downloaded to {out_path}")
     except Exception as e:
-        print(f"Error downloading: {e}")
+        print(f"Error downloading: {e}", file=sys.stderr)
+        sys.exit(1)

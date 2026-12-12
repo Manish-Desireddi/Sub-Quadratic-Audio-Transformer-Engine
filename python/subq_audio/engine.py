@@ -12,6 +12,9 @@ from . import _C
 
 TensorLike = Union[np.ndarray, Any]
 
+# Single source of truth for the decay clamp used when converting gamma to logit space.
+DECAY_CLAMP_EPS: float = _C.DECAY_CLAMP_EPS
+
 
 class AudioTransformerEngine:
     """
@@ -33,7 +36,12 @@ class AudioTransformerEngine:
         return self._device_id
 
     def load_weights(self, filepath: str) -> None:
-        """Loads weights from safetensors file directly into memory arena."""
+        """Validates and parses a safetensors file into the memory arena.
+
+        The C++ engine runs the attention kernels only; it has no projection, MLP or norm layers,
+        so the loaded tensors are not consumed by `forward` (ADR-0007). For a trained model use
+        `subq_audio.model.SubQAudioModel`.
+        """
         if not os.path.exists(filepath):
             raise FileNotFoundError(f"Model weight file not found: {filepath}")
         self._engine.load(filepath)
@@ -43,16 +51,58 @@ class AudioTransformerEngine:
         """Returns hardware execution and telemetry info."""
         return _C.get_device_info()
 
+    def _check_raw_inputs(self, *tensors: Any) -> None:
+        """Validates tensors before their raw pointers reach the kernels."""
+        import torch
+
+        ref = tensors[0]
+        for t in tensors:
+            if t.dtype != torch.float32:
+                raise TypeError(f"Raw device path requires float32 tensors, got {t.dtype}")
+            if t.ndim != 3:
+                raise ValueError(f"Expected 3D (batch, seq_len, d_model) tensors, got {tuple(t.shape)}")
+            if t.shape != ref.shape:
+                raise ValueError(f"Tensor shape mismatch: {tuple(t.shape)} vs {tuple(ref.shape)}")
+        for t in tensors:
+            if not t.is_cuda:
+                raise ValueError("Raw device path requires every tensor to be on the GPU")
+            if t.device.index != self._device_id:
+                raise ValueError(
+                    f"Tensor is on {t.device} but the engine is bound to cuda:{self._device_id}"
+                )
+
+    def _check_state_tensor(self, state: Any, batch: int, num_heads: int, d_model: int) -> None:
+        """The state pointer is written by the kernels, so shape, dtype and device must be exact."""
+        import torch
+
+        head_dim = d_model // num_heads
+        expected = (batch * num_heads, head_dim, head_dim)
+        if state.dtype != torch.float32 or not state.is_cuda or not state.is_contiguous():
+            raise ValueError("state must be a contiguous float32 CUDA tensor")
+        if tuple(state.shape) != expected:
+            raise ValueError(f"state must have shape {expected}, got {tuple(state.shape)}")
+        if state.device.index != self._device_id:
+            raise ValueError(f"state is on {state.device} but the engine is bound to cuda:{self._device_id}")
+
     def forward(
         self,
         Q: TensorLike,
         K: TensorLike,
         V: TensorLike,
         decay_factor: float = 0.99,
+        state: Optional[TensorLike] = None,
+        num_heads: int = 1,
+        head_decay: Optional[TensorLike] = None,
     ) -> TensorLike:
         """
-        Executes forward attention pass.
+        Executes forward attention pass over [batch, seq_len, num_heads * head_dim] tensors.
         Dispatches automatically to zero-copy GPU pointer or CPU buffer protocol.
+
+        `state` ([batch * num_heads, head_dim, head_dim], float32) is the initial recurrence state
+        and is updated in place, so a stream can be fed in pieces without losing context.
+        `head_decay` ([num_heads]) gives each head its own decay. Both apply to the C++ engine
+        paths (NumPy arrays and float32 CUDA tensors); the torch fallback uses the separate
+        normalised operator and does not take them.
         """
         # PyTorch Tensor Dispatch
         if hasattr(Q, "is_cuda"):
@@ -61,9 +111,14 @@ class AudioTransformerEngine:
                 raise TypeError(f"Expected torch.Tensor, got {type(Q)}")
 
             orig_dtype = Q.dtype
-            if orig_dtype in (torch.float16, torch.bfloat16) or not Q.is_cuda or str(Q.device).startswith(("cpu", "mps")):
+            if orig_dtype != torch.float32 or not Q.is_cuda or str(Q.device).startswith(("cpu", "mps")):
+                if state is not None or head_decay is not None or num_heads != 1:
+                    raise ValueError(
+                        "state, head_decay and num_heads are supported by the C++ engine paths only "
+                        "(NumPy arrays or float32 CUDA tensors)"
+                    )
                 from .autograd import chunkwise_flash_linear_attention
-                gamma = min(max(float(decay_factor), 1e-7), 1.0 - 1e-7)
+                gamma = min(max(float(decay_factor), DECAY_CLAMP_EPS), 1.0 - DECAY_CLAMP_EPS)
                 logit_w = math.log(gamma / (1.0 - gamma))
                 decay_w_t = torch.tensor(logit_w, dtype=orig_dtype, device=Q.device)
                 O, _ = chunkwise_flash_linear_attention(Q, K, V, decay_w=decay_w_t)
@@ -71,14 +126,26 @@ class AudioTransformerEngine:
 
             if Q.is_cuda and hasattr(K, "is_cuda") and K.is_cuda and hasattr(V, "is_cuda") and V.is_cuda:
                 # GPU Zero-Copy Direct Device Execution
+                self._check_raw_inputs(Q, K, V)
                 Q_c = Q.contiguous()
                 K_c = K.contiguous()
                 V_c = V.contiguous()
                 O = torch.empty_like(Q_c)
                 batch, seq_len, d_model = Q_c.shape
+                state_ptr = 0
+                if state is not None:
+                    self._check_state_tensor(state, batch, num_heads, d_model)
+                    state_ptr = state.data_ptr()
+                decay_ptr = 0
+                if head_decay is not None:
+                    if not (head_decay.is_cuda and head_decay.dtype == torch.float32
+                            and head_decay.is_contiguous() and head_decay.numel() == num_heads):
+                        raise ValueError("head_decay must be a contiguous float32 CUDA tensor of num_heads values")
+                    decay_ptr = head_decay.data_ptr()
                 self._engine.forward_raw(
                     Q_c.data_ptr(), K_c.data_ptr(), V_c.data_ptr(), O.data_ptr(),
-                    int(batch), int(seq_len), int(d_model), float(decay_factor)
+                    int(batch), int(seq_len), int(d_model), float(decay_factor),
+                    int(state_ptr), int(num_heads), int(decay_ptr),
                 )
                 return O
 
@@ -86,7 +153,8 @@ class AudioTransformerEngine:
         Q_np = np.ascontiguousarray(Q, dtype=np.float32)
         K_np = np.ascontiguousarray(K, dtype=np.float32)
         V_np = np.ascontiguousarray(V, dtype=np.float32)
-        return self._engine.forward(Q_np, K_np, V_np, float(decay_factor))
+        decay_np = None if head_decay is None else np.ascontiguousarray(head_decay, dtype=np.float32)
+        return self._engine.forward(Q_np, K_np, V_np, float(decay_factor), state, int(num_heads), decay_np)
 
     def backward(
         self,
@@ -102,12 +170,12 @@ class AudioTransformerEngine:
         if hasattr(Q, "is_cuda"):
             import torch
             orig_dtype = Q.dtype
-            if orig_dtype in (torch.float16, torch.bfloat16) or not Q.is_cuda or str(Q.device).startswith(("cpu", "mps")):
+            if orig_dtype != torch.float32 or not Q.is_cuda or str(Q.device).startswith(("cpu", "mps")):
                 from .autograd import SubQAttentionFunction
                 q_req = Q.detach().clone().requires_grad_(True)
                 k_req = K.detach().clone().requires_grad_(True)
                 v_req = V.detach().clone().requires_grad_(True)
-                gamma = min(max(float(decay_factor), 1e-7), 1.0 - 1e-7)
+                gamma = min(max(float(decay_factor), DECAY_CLAMP_EPS), 1.0 - DECAY_CLAMP_EPS)
                 logit_w = math.log(gamma / (1.0 - gamma))
                 decay_t = torch.tensor(logit_w, dtype=orig_dtype, device=Q.device, requires_grad=True)
                 out = SubQAttentionFunction.apply(q_req, k_req, v_req, decay_t)
@@ -123,6 +191,7 @@ class AudioTransformerEngine:
                 )
 
             if Q.is_cuda and hasattr(dO, "is_cuda") and dO.is_cuda:
+                self._check_raw_inputs(dO, Q, K, V)
                 dO_c = dO.contiguous()
                 Q_c = Q.contiguous()
                 K_c = K.contiguous()

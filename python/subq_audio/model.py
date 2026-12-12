@@ -6,7 +6,7 @@
 # 
 
 import math
-from typing import Optional, Tuple, Union, List
+from typing import Iterable, Iterator, Optional, Tuple, Union, List
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -16,6 +16,43 @@ from transformers.modeling_outputs import BaseModelOutputWithPast, CausalLMOutpu
 from transformers.generation.utils import GenerationMixin
 
 from subq_audio.autograd import SubQLinearAttention
+
+
+class _StreamingConv1d:
+    """Exact incremental evaluation of an nn.Conv1d over a stream.
+
+    Keeps only the unconsumed tail of the zero-padded input, so memory is bounded by the kernel
+    size and the chunk length. `feed` returns the outputs that are complete; `finish` appends the
+    right padding and returns the rest, matching a single padded pass.
+    """
+
+    def __init__(self, conv: nn.Conv1d):
+        self.conv = conv
+        self.buffer: Optional[torch.Tensor] = None
+
+    def _run(self) -> torch.Tensor:
+        k, s = self.conv.kernel_size[0], self.conv.stride[0]
+        length = self.buffer.shape[-1]
+        if length < k:
+            return self.buffer.new_zeros(self.buffer.shape[0], self.conv.out_channels, 0)
+        n_out = (length - k) // s + 1
+        out = F.conv1d(self.buffer, self.conv.weight, self.conv.bias, stride=s)
+        self.buffer = self.buffer[..., n_out * s:]
+        return out
+
+    def feed(self, x: torch.Tensor) -> torch.Tensor:
+        if self.buffer is None:
+            left = x.new_zeros(x.shape[0], x.shape[1], self.conv.padding[0])
+            self.buffer = left
+        self.buffer = torch.cat([self.buffer, x], dim=-1)
+        return self._run()
+
+    def finish(self) -> torch.Tensor:
+        if self.buffer is None:
+            return None
+        right = self.buffer.new_zeros(self.buffer.shape[0], self.buffer.shape[1], self.conv.padding[0])
+        self.buffer = torch.cat([self.buffer, right], dim=-1)
+        return self._run()
 
 
 class SubQAudioConfig(PretrainedConfig):
@@ -88,7 +125,7 @@ class SubQAudioMLP(nn.Module):
         elif config.hidden_act == "relu":
             self.act_fn = nn.ReLU()
         else:
-            self.act_fn = nn.GELU()
+            raise ValueError(f"Unsupported hidden_act {config.hidden_act!r}; expected 'gelu', 'silu' or 'relu'")
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.fc2(self.act_fn(self.fc1(x)))
@@ -194,6 +231,70 @@ class SubQAudioModel(SubQAudioPreTrainedModel):
     def set_input_embeddings(self, value):
         self.embed_tokens = value
 
+    def stream(
+        self,
+        chunks: Iterable[torch.Tensor],
+        kind: str = "input_values",
+    ) -> Iterator[torch.Tensor]:
+        """Runs the backbone over an iterable of chunks and yields hidden states per chunk.
+
+        Activation memory is bounded by the chunk size: the waveform frontend is evaluated
+        incrementally and every layer carries its recurrent state from one chunk to the next.
+        The concatenated output equals a single forward pass. `kind` is "input_values"
+        (waveform [B, samples]), "input_ids" or "inputs_embeds".
+        """
+        if kind not in ("input_values", "input_ids", "inputs_embeds"):
+            raise ValueError(f"Unsupported stream kind {kind!r}")
+        states: List[Optional[torch.Tensor]] = [None] * len(self.layers)
+        convs = [m for m in self.audio_frontend if isinstance(m, nn.Conv1d)]
+        stages = [_StreamingConv1d(c) for c in convs]
+        act = self.audio_frontend[1]
+
+        def run_layers(hidden: torch.Tensor) -> torch.Tensor:
+            for i, layer in enumerate(self.layers):
+                hidden, states[i] = layer(hidden, past_state=states[i], use_cache=True)
+            return self.norm(hidden)
+
+        def frontend(chunk: Optional[torch.Tensor]) -> torch.Tensor:
+            first, second = stages
+            if chunk is not None:
+                if chunk.ndim == 2:
+                    chunk = chunk.unsqueeze(1)
+                y = act(first.feed(chunk))
+                z = second.feed(y)
+            else:
+                y_tail = first.finish()
+                z = second.feed(act(y_tail)) if y_tail is not None else None
+                tail = second.finish()
+                z = tail if z is None else torch.cat([z, tail], dim=-1) if tail is not None else z
+            return z
+
+        with torch.no_grad():
+            for chunk in chunks:
+                if kind == "input_values":
+                    frames = frontend(chunk).transpose(1, 2)
+                elif kind == "input_ids":
+                    frames = self.embed_tokens(chunk)
+                else:
+                    frames = chunk
+                if frames.shape[1] > 0:
+                    yield run_layers(frames)
+            if kind == "input_values":
+                frames = frontend(None)
+                if frames is not None and frames.shape[-1] > 0:
+                    yield run_layers(frames.transpose(1, 2))
+
+    def _frame_mask(self, sample_mask: torch.Tensor, num_frames: int) -> torch.Tensor:
+        """Maps a per-sample mask to frontend frames, assuming right padding."""
+        if sample_mask.ndim != 2:
+            raise ValueError("attention_mask for input_values must be 2-D [batch, samples]")
+        lengths = (sample_mask != 0).sum(dim=-1)
+        for conv in (m for m in self.audio_frontend if isinstance(m, nn.Conv1d)):
+            k, st, pad = conv.kernel_size[0], conv.stride[0], conv.padding[0]
+            lengths = torch.div(lengths + 2 * pad - k, st, rounding_mode="floor") + 1
+        lengths = lengths.clamp(min=0, max=num_frames)
+        return (torch.arange(num_frames, device=sample_mask.device)[None, :] < lengths[:, None]).long()
+
     def forward(
         self,
         input_ids: Optional[torch.LongTensor] = None,
@@ -221,6 +322,8 @@ class SubQAudioModel(SubQAudioPreTrainedModel):
             if input_values.ndim == 2:
                 input_values = input_values.unsqueeze(1)
             hidden_states = self.audio_frontend(input_values).transpose(1, 2)
+            if attention_mask is not None and attention_mask.shape[-1] != hidden_states.shape[1]:
+                attention_mask = self._frame_mask(attention_mask, hidden_states.shape[1])
         else:
             raise ValueError("You have to specify either input_ids, inputs_embeds, or input_values")
 
@@ -327,13 +430,23 @@ class SubQAudioForCausalLM(SubQAudioPreTrainedModel, GenerationMixin):
             hidden_states=outputs.hidden_states,
         )
 
+    def stream(self, chunks: Iterable[torch.Tensor], kind: str = "input_values") -> Iterator[torch.Tensor]:
+        """Yields logits per chunk; see SubQAudioModel.stream for the memory and equality guarantees."""
+        for hidden in self.model.stream(chunks, kind=kind):
+            yield self.lm_head(hidden)
+
     def prepare_inputs_for_generation(
         self, input_ids: torch.LongTensor, past_key_values=None, **kwargs
     ) -> dict:
+        attention_mask = kwargs.get("attention_mask")
         if past_key_values is not None:
             input_ids = input_ids[:, -1:]
+            if attention_mask is not None:
+                # The recurrent state already holds the masked prefix; only the new token's flag is needed.
+                attention_mask = attention_mask[:, -input_ids.shape[1]:]
         return {
             "input_ids": input_ids,
+            "attention_mask": attention_mask,
             "past_key_values": past_key_values,
             "use_cache": kwargs.get("use_cache", True),
         }

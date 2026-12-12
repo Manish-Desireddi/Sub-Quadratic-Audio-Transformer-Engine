@@ -7,10 +7,13 @@
 
 #include "safetensors.hpp"
 #include "gpu_macros.hpp"
-#include "sha256.hpp"
-#include <iostream>
+#include <algorithm>
+#include <cerrno>
+#include <cstdint>
 #include <cstring>
+#include <iostream>
 #include <nlohmann/json.hpp>
+#include <unordered_set>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -23,6 +26,107 @@
 
 using json = nlohmann::json;
 
+namespace {
+
+// Read-only file mapping released on every exit path of load().
+class MappedFile {
+public:
+  MappedFile() = default;
+  MappedFile(const MappedFile &) = delete;
+  MappedFile &operator=(const MappedFile &) = delete;
+  ~MappedFile() { close(); }
+
+  // Returns an empty string on success, otherwise a human-readable reason.
+  std::string open(const std::string &path) {
+#ifdef _WIN32
+    HANDLE file = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) {
+      return "cannot open file (error " + std::to_string(GetLastError()) + ")";
+    }
+    LARGE_INTEGER size;
+    if (!GetFileSizeEx(file, &size) || size.QuadPart < 0) {
+      CloseHandle(file);
+      return "cannot query file size";
+    }
+    size_ = static_cast<size_t>(size.QuadPart);
+    HANDLE mapping = CreateFileMappingA(file, NULL, PAGE_READONLY, 0, 0, NULL);
+    if (mapping == NULL) {
+      CloseHandle(file);
+      return "cannot create file mapping (empty or unmappable file)";
+    }
+    data_ = static_cast<uint8_t *>(MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0));
+    CloseHandle(mapping);
+    CloseHandle(file);
+    if (!data_) {
+      return "cannot map view of file";
+    }
+#else
+    int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) {
+      return std::string("cannot open file: ") + std::strerror(errno);
+    }
+    struct stat sb;
+    if (fstat(fd, &sb) < 0) {
+      std::string reason = std::string("fstat failed: ") + std::strerror(errno);
+      ::close(fd);
+      return reason;
+    }
+    size_ = static_cast<size_t>(sb.st_size);
+    void *p = mmap(NULL, size_, PROT_READ, MAP_PRIVATE, fd, 0);
+    ::close(fd);
+    if (p == MAP_FAILED) {
+      return std::string("mmap failed: ") + std::strerror(errno);
+    }
+    data_ = static_cast<uint8_t *>(p);
+#endif
+    return {};
+  }
+
+  const uint8_t *data() const { return data_; }
+  size_t size() const { return size_; }
+
+private:
+  void close() {
+    if (!data_) return;
+#ifdef _WIN32
+    UnmapViewOfFile(data_);
+#else
+    munmap(data_, size_);
+#endif
+    data_ = nullptr;
+  }
+
+  uint8_t *data_ = nullptr;
+  size_t size_ = 0;
+};
+
+bool dtype_info(const std::string &dtype, PrecisionMode &precision,
+                size_t &item_size) {
+  if (dtype == "F32") {
+    precision = PrecisionMode::FP32;
+    item_size = 4;
+  } else if (dtype == "F16") {
+    precision = PrecisionMode::FP16;
+    item_size = 2;
+  } else if (dtype == "BF16") {
+    precision = PrecisionMode::BF16;
+    item_size = 2;
+  } else {
+    return false;
+  }
+  return true;
+}
+
+// a * b with overflow detection; returns false if the product exceeds SIZE_MAX.
+bool checked_mul(size_t a, size_t b, size_t &out) {
+  if (a != 0 && b > SIZE_MAX / a) return false;
+  out = a * b;
+  return true;
+}
+
+} // namespace
+
 SafetensorLoader::SafetensorLoader(MemoryArena &arena)
     : arena_(arena), data_start_offset_(0) {}
 
@@ -31,168 +135,211 @@ bool SafetensorLoader::load(const std::string &filepath) {
   metadata_map_.clear();
   tensors_.clear();
 
-  size_t file_size = 0;
-  uint8_t *mapped_data = nullptr;
-
-#ifdef _WIN32
-  HANDLE hFile = CreateFileA(filepath.c_str(), GENERIC_READ, FILE_SHARE_READ,
-                             NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-  if (hFile == INVALID_HANDLE_VALUE) {
-    std::cerr << "Failed to open safetensors file: " << filepath << std::endl;
-    return false;
-  }
-  LARGE_INTEGER size;
-  GetFileSizeEx(hFile, &size);
-  file_size = size.QuadPart;
-
-  HANDLE hMapping = CreateFileMappingA(hFile, NULL, PAGE_READONLY, 0, 0, NULL);
-  if (hMapping == NULL) {
-    CloseHandle(hFile);
+  MappedFile file;
+  const std::string open_error = file.open(filepath);
+  if (!open_error.empty()) {
+    std::cerr << "Failed to open safetensors file '" << filepath
+              << "': " << open_error << std::endl;
     return false;
   }
 
-  mapped_data = (uint8_t *)MapViewOfFile(hMapping, FILE_MAP_READ, 0, 0, 0);
-  CloseHandle(hMapping);
-  CloseHandle(hFile);
-#else
-  int fd = open(filepath.c_str(), O_RDONLY);
-  if (fd < 0)
-    return false;
-  struct stat sb;
-  if (fstat(fd, &sb) < 0) {
-    close(fd);
-    return false;
-  }
-  file_size = sb.st_size;
-  mapped_data = (uint8_t *)mmap(NULL, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
-  close(fd);
-  if (mapped_data == MAP_FAILED)
-    return false;
-#endif
-
-  if (!mapped_data || file_size < 8)
-    return false;
-
-  // Security: Compute SHA-256 Hash
-  SHA256 sha;
-  sha.update(mapped_data, file_size);
-  std::string file_hash = sha.digest();
-
-  // Parse Header
-  uint64_t header_size = *reinterpret_cast<uint64_t *>(mapped_data);
-
-  // Security: Prevent Integer Overflow (CWE-190) wrapping the buffer boundaries
-  if (file_size < 8 || header_size > (file_size - 8)) {
-    std::cerr
-        << "[Security] Invalid header size: Buffer overflow attempt detected!"
-        << std::endl;
-#ifdef _WIN32
-    UnmapViewOfFile(mapped_data);
-#else
-    munmap(mapped_data, file_size);
-#endif
+  const uint8_t *mapped_data = file.data();
+  const size_t file_size = file.size();
+  if (file_size < 8) {
+    std::cerr << "Safetensors file too small for header length prefix."
+              << std::endl;
     return false;
   }
 
-  std::string header_str(reinterpret_cast<char *>(mapped_data + 8),
-                         header_size);
-  data_start_offset_ = 8 + header_size;
+  // memcpy instead of a cast: the prefix is not guaranteed to be aligned.
+  uint64_t header_size = 0;
+  std::memcpy(&header_size, mapped_data, sizeof(header_size));
+
+  // Subtraction form avoids wrap-around of 8 + header_size (CWE-190).
+  if (header_size > file_size - 8) {
+    std::cerr << "[Security] Invalid header size: exceeds file bounds."
+              << std::endl;
+    return false;
+  }
+  // Bounds the JSON parser's memory use on hostile input.
+  if (header_size > kMaxHeaderBytes) {
+    std::cerr << "[Security] Safetensors header exceeds " << kMaxHeaderBytes
+              << " byte limit." << std::endl;
+    return false;
+  }
+
+  data_start_offset_ = 8 + static_cast<size_t>(header_size);
+  const size_t data_size = file_size - data_start_offset_;
+
+  // Restore arena and maps on any failure so a rejected file leaves no trace.
+  const size_t arena_offset_before = arena_.get_offset();
+  bool committed = false;
+  struct Rollback {
+    SafetensorLoader &self;
+    size_t arena_offset;
+    bool &committed;
+    ~Rollback() {
+      if (committed) return;
+      self.metadata_map_.clear();
+      self.tensors_.clear();
+      self.arena_.set_offset(arena_offset);
+    }
+  } rollback{*this, arena_offset_before, committed};
 
   try {
-    json header = json::parse(header_str);
+    // nlohmann keeps the last of any repeated key, so duplicates must be caught while
+    // parsing; afterwards a tensor declared twice with different ranges is invisible.
+    std::unordered_set<std::string> top_level_keys;
+    std::string duplicate_key;
+    auto track_keys = [&](int depth, json::parse_event_t event, json &parsed) {
+      if (depth == 1 && event == json::parse_event_t::key &&
+          !top_level_keys.insert(parsed.get<std::string>()).second &&
+          duplicate_key.empty()) {
+        duplicate_key = parsed.get<std::string>();
+      }
+      return true;
+    };
+    json header = json::parse(
+        mapped_data + 8, mapped_data + 8 + static_cast<size_t>(header_size),
+        track_keys);
+    if (!duplicate_key.empty()) {
+      throw std::runtime_error("Duplicate tensor name '" + duplicate_key + "' in header.");
+    }
+    if (!header.is_object()) {
+      throw std::runtime_error("Header is not a JSON object.");
+    }
 
-    // Security: Validate tensor dimensions and offsets
+    // First pass: validate every entry and collect byte ranges, so nothing is
+    // allocated for a file that is going to be rejected anyway.
+    struct Entry {
+      std::string name;
+      std::vector<size_t> shape;
+      std::string dtype;
+      PrecisionMode precision;
+      size_t start;
+      size_t end;
+    };
+    std::vector<Entry> entries;
+    entries.reserve(header.size());
+
     for (auto &el : header.items()) {
-      if (el.key() == "__metadata__")
-        continue;
+      if (el.key() == "__metadata__") continue;
 
-      auto &tensor = el.value();
-      std::string dtype = tensor.value("dtype", "F32");
-      std::vector<size_t> shape = tensor["shape"].get<std::vector<size_t>>();
+      const json &tensor = el.value();
+      if (!tensor.is_object()) {
+        throw std::runtime_error("Tensor entry '" + el.key() + "' is not an object.");
+      }
+      if (!tensor.contains("dtype") || !tensor["dtype"].is_string()) {
+        throw std::runtime_error("Tensor '" + el.key() + "' has no dtype.");
+      }
 
-      if (shape.size() > 4) {
+      Entry entry;
+      entry.name = el.key();
+      entry.dtype = tensor["dtype"].get<std::string>();
+      size_t item_size = 0;
+      if (!dtype_info(entry.dtype, entry.precision, item_size)) {
+        throw std::runtime_error("Tensor '" + el.key() + "' has unsupported dtype '" +
+                                 entry.dtype + "' (supported: F32, F16, BF16).");
+      }
+
+      if (!tensor.contains("shape") || !tensor["shape"].is_array()) {
+        throw std::runtime_error("Tensor '" + el.key() + "' has no shape.");
+      }
+      const json &shape_json = tensor["shape"];
+      if (shape_json.size() > 4) {
         throw std::runtime_error("Invalid shape dimensions (max 4 allowed).");
       }
+      size_t element_count = 1;
+      for (const auto &dim : shape_json) {
+        // is_number_unsigned rejects negatives instead of wrapping them.
+        if (!dim.is_number_unsigned()) {
+          throw std::runtime_error("Tensor '" + el.key() +
+                                   "' has a non-integer or negative dimension.");
+        }
+        const size_t d = dim.get<size_t>();
+        if (!checked_mul(element_count, d, element_count)) {
+          throw std::runtime_error("Tensor '" + el.key() + "' element count overflows.");
+        }
+        entry.shape.push_back(d);
+      }
 
-      std::vector<size_t> offsets =
-          tensor["data_offsets"].get<std::vector<size_t>>();
-
-      // Security: Prevent Integer Underflow/Overflow on offsets (CWE-191)
-      if (offsets.size() != 2 || offsets[0] > offsets[1]) {
+      if (!tensor.contains("data_offsets") || !tensor["data_offsets"].is_array() ||
+          tensor["data_offsets"].size() != 2 ||
+          !tensor["data_offsets"][0].is_number_unsigned() ||
+          !tensor["data_offsets"][1].is_number_unsigned()) {
         throw std::runtime_error("Invalid data offsets in header.");
       }
-      if (offsets[1] > file_size || data_start_offset_ > file_size - offsets[1]) {
-        throw std::runtime_error(
-            "Data offsets exceed file size boundaries or overflowed.");
+      entry.start = tensor["data_offsets"][0].get<size_t>();
+      entry.end = tensor["data_offsets"][1].get<size_t>();
+      if (entry.start > entry.end || entry.end > data_size) {
+        throw std::runtime_error("Data offsets exceed file size boundaries.");
       }
 
-      // Compute contiguous row-major strides
-      std::vector<size_t> strides(shape.size());
-      if (!shape.empty()) {
+      size_t expected_bytes = 0;
+      if (!checked_mul(element_count, item_size, expected_bytes) ||
+          expected_bytes != entry.end - entry.start) {
+        throw std::runtime_error("Tensor '" + el.key() +
+                                 "' shape and dtype do not match its byte range.");
+      }
+      entries.push_back(std::move(entry));
+    }
+
+    // Overlapping ranges would alias one file region into two tensors.
+    std::vector<const Entry *> by_start;
+    by_start.reserve(entries.size());
+    for (const auto &e : entries) by_start.push_back(&e);
+    std::sort(by_start.begin(), by_start.end(),
+              [](const Entry *a, const Entry *b) { return a->start < b->start; });
+    for (size_t i = 1; i < by_start.size(); ++i) {
+      if (by_start[i]->start < by_start[i - 1]->end) {
+        throw std::runtime_error("Tensors '" + by_start[i - 1]->name + "' and '" +
+                                 by_start[i]->name + "' overlap.");
+      }
+    }
+
+    // Second pass: copy into the arena.
+    for (const auto &entry : entries) {
+      std::vector<size_t> strides(entry.shape.size());
+      if (!entry.shape.empty()) {
         strides.back() = 1;
-        for (int i = static_cast<int>(shape.size()) - 2; i >= 0; --i) {
-          strides[i] = strides[i + 1] * shape[i + 1];
+        for (int i = static_cast<int>(entry.shape.size()) - 2; i >= 0; --i) {
+          strides[i] = strides[i + 1] * entry.shape[i + 1];
         }
       }
 
-      // Map dtype string to precision enum
-      PrecisionMode prec = PrecisionMode::FP32;
-      if (dtype == "F16") {
-        prec = PrecisionMode::FP16;
-      } else if (dtype == "BF16") {
-        prec = PrecisionMode::BF16;
-      }
-
-      // Store metadata
       SafetensorMetadata meta;
-      meta.dtype = dtype;
-      meta.shape = shape;
-      meta.data_offset_start = offsets[0];
-      meta.data_offset_end = offsets[1];
-      metadata_map_[el.key()] = meta;
+      meta.dtype = entry.dtype;
+      meta.shape = entry.shape;
+      meta.data_offset_start = entry.start;
+      meta.data_offset_end = entry.end;
+      metadata_map_[entry.name] = meta;
 
-      // Zero-Copy Mapped loading to Arena
-      size_t tensor_bytes = (offsets[1] - offsets[0]);
+      const size_t tensor_bytes = entry.end - entry.start;
       void *d_ptr = arena_.allocate(tensor_bytes);
+      const uint8_t *src = mapped_data + data_start_offset_ + entry.start;
 
-      // Map directly from host RAM (mmap) to GPU VRAM or host memory
 #if defined(USE_CUDA) || defined(USE_HIP)
-      CHECK_GPU_ERROR(gpuMemcpy(d_ptr,
-                                mapped_data + data_start_offset_ + offsets[0],
-                                tensor_bytes, gpuMemcpyHostToDevice));
-      bool on_host = false;
+      CHECK_GPU_ERROR(gpuMemcpy(d_ptr, src, tensor_bytes, gpuMemcpyHostToDevice));
+      const bool on_host = false;
 #else
-      std::memcpy(d_ptr, mapped_data + data_start_offset_ + offsets[0],
-                  tensor_bytes);
-      bool on_host = true;
+      std::memcpy(d_ptr, src, tensor_bytes);
+      const bool on_host = true;
 #endif
 
-      // Store registered TensorDescriptor
       TensorDescriptor td;
-      td.dimensions = shape;
+      td.dimensions = entry.shape;
       td.strides = strides;
-      td.precision = prec;
+      td.precision = entry.precision;
       td.data = d_ptr;
       td.is_on_host = on_host;
-      tensors_[el.key()] = td;
+      tensors_[entry.name] = td;
     }
-
   } catch (const std::exception &e) {
     std::cerr << "Failed to parse Safetensors: " << e.what() << std::endl;
-#ifdef _WIN32
-    UnmapViewOfFile(mapped_data);
-#else
-    munmap(mapped_data, file_size);
-#endif
     return false;
   }
 
-#ifdef _WIN32
-  UnmapViewOfFile(mapped_data);
-#else
-  munmap(mapped_data, file_size);
-#endif
-
+  committed = true;
   return true;
 }
 

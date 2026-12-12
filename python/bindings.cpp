@@ -15,41 +15,36 @@
 #include "gpu_macros.hpp"
 #include "safetensors.hpp"
 #include "audio_stream.hpp"
+#include <memory>
+#include <optional>
 #include <mutex>
 #include <vector>
 #include <cmath>
 #include <cstring>
 #include <algorithm>
 
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
-#include <xmmintrin.h>
-#include <pmmintrin.h>
-#define SUBQ_ENABLE_DENORMALS_FLUSH() do { \
-    _MM_SET_FLUSH_ZERO_MODE(_MM_FLUSH_ZERO_ON); \
-    _MM_SET_DENORMALS_ZERO_MODE(_MM_DENORMALS_ZERO_ON); \
-} while(0)
-#else
-#define SUBQ_ENABLE_DENORMALS_FLUSH() do {} while(0)
-#endif
-
 namespace py = pybind11;
+
+// Backward works on w = logit(gamma), which is infinite at gamma = 0 or 1. Both ends are pulled
+// in by this much; the Python layer reads the same value from the module.
+constexpr float kDecayClampEps = 1e-6f;
 
 py::dict get_device_info() {
     py::dict info;
 #if defined(USE_CUDA)
     int device = 0;
-    cudaGetDevice(&device);
+    CHECK_GPU_ERROR(cudaGetDevice(&device));
     cudaDeviceProp prop;
-    cudaGetDeviceProperties(&prop, device);
+    CHECK_GPU_ERROR(cudaGetDeviceProperties(&prop, device));
     info["backend"] = "CUDA";
     info["architecture"] = std::string("SM ") + std::to_string(prop.major) + "." + std::to_string(prop.minor);
     info["memory_size"] = prop.totalGlobalMem;
     info["bfloat16_supported"] = (prop.major >= 8);
 #elif defined(USE_HIP)
     int device = 0;
-    hipGetDevice(&device);
+    CHECK_GPU_ERROR(hipGetDevice(&device));
     hipDeviceProp_t prop;
-    hipGetDeviceProperties(&prop, device);
+    CHECK_GPU_ERROR(hipGetDeviceProperties(&prop, device));
     info["backend"] = "HIP";
     info["architecture"] = std::string(prop.gcnArchName);
     info["memory_size"] = prop.totalGlobalMem;
@@ -61,6 +56,8 @@ py::dict get_device_info() {
     info["memory_size"] = 0;
     info["bfloat16_supported"] = false;
 #endif
+    // bfloat16_supported describes the hardware only; every kernel computes in float32.
+    info["compute_precision"] = "FP32";
     return info;
 }
 
@@ -91,7 +88,6 @@ public:
 
     explicit SubQEngineWrapper(size_t vram_capacity = 32 * 1024 * 1024, int device_id = 0) 
         : device_id_(prepare_device(device_id)), arena_(vram_capacity), engine_(arena_) {
-        SUBQ_ENABLE_DENORMALS_FLUSH();
     }
 
     int device_id() const {
@@ -99,6 +95,9 @@ public:
     }
 
     void load(const std::string& filepath) {
+        // GIL first, then the arena mutex: taking them in the other order deadlocks against a
+        // thread that holds the mutex and is waiting to get the GIL back.
+        py::gil_scoped_release nogil;
         std::lock_guard<std::mutex> lock(arena_mutex_);
         try {
             CHECK_GPU_ERROR(gpuSetDevice(device_id_));
@@ -113,13 +112,17 @@ public:
         }
     }
 
-    py::array_t<float> forward(py::array_t<float, py::array::c_style | py::array::forcecast> Q, 
-                               py::array_t<float, py::array::c_style | py::array::forcecast> K, 
-                               py::array_t<float, py::array::c_style | py::array::forcecast> V,
-                               float decay_factor = 0.99f) {
-        std::lock_guard<std::mutex> lock(arena_mutex_);
+    using FloatArray = py::array_t<float, py::array::c_style | py::array::forcecast>;
+    // No forcecast: the state is updated in place, so a converted copy would silently lose it.
+    using StateArray = py::array_t<float, py::array::c_style>;
+
+    // state: optional [batch * num_heads, head_dim, head_dim], read as the initial recurrence
+    // state and overwritten with the final one, so a stream can be processed in pieces without
+    // losing context. head_decay: optional [num_heads] per-head gamma (overrides decay_factor).
+    py::array_t<float> forward(FloatArray Q, FloatArray K, FloatArray V, float decay_factor = 0.99f,
+                               std::optional<StateArray> state = std::nullopt, size_t num_heads = 1,
+                               std::optional<FloatArray> head_decay = std::nullopt) {
         try {
-            CHECK_GPU_ERROR(gpuSetDevice(device_id_));
             py::buffer_info buf_Q = Q.request();
             py::buffer_info buf_K = K.request();
             py::buffer_info buf_V = V.request();
@@ -136,6 +139,33 @@ public:
                 buf_V.shape[0] != batch || buf_V.shape[1] != seq_len || buf_V.shape[2] != d_model) {
                 throw std::runtime_error("Shape mismatch between Q, K, V tensors");
             }
+            if (num_heads == 0 || d_model % num_heads != 0) {
+                throw std::runtime_error("d_model must be a positive multiple of num_heads (heads=" +
+                                         std::to_string(num_heads) + ")");
+            }
+            const size_t head_dim = d_model / num_heads;
+            const size_t state_elements = batch * num_heads * head_dim * head_dim;
+
+            float* host_state = nullptr;
+            if (state) {
+                py::buffer_info buf_S = state->request(true);
+                if (buf_S.ndim != 3 || static_cast<size_t>(buf_S.shape[0]) != batch * num_heads ||
+                    static_cast<size_t>(buf_S.shape[1]) != head_dim || static_cast<size_t>(buf_S.shape[2]) != head_dim) {
+                    throw std::runtime_error("State must have shape [batch * num_heads, head_dim, head_dim] = [" +
+                                             std::to_string(batch * num_heads) + ", " + std::to_string(head_dim) +
+                                             ", " + std::to_string(head_dim) + "]");
+                }
+                host_state = static_cast<float*>(buf_S.ptr);
+            }
+            std::vector<float> host_decay;
+            if (head_decay) {
+                py::buffer_info buf_D = head_decay->request();
+                if (buf_D.ndim != 1 || static_cast<size_t>(buf_D.shape[0]) != num_heads) {
+                    throw std::runtime_error("head_decay must have shape [num_heads]");
+                }
+                const float* d = static_cast<const float*>(buf_D.ptr);
+                host_decay.assign(d, d + num_heads);
+            }
 
             size_t total_elements = batch * seq_len * d_model;
             float* host_out_data = new float[total_elements];
@@ -150,14 +180,32 @@ public:
                 free_when_done
             );
 
+            {
+            // Inputs are validated and the output array exists; the rest touches no Python objects.
+            py::gil_scoped_release nogil;
+            std::lock_guard<std::mutex> lock(arena_mutex_);
+            CHECK_GPU_ERROR(gpuSetDevice(device_id_));
             arena_.reset_head();
-            size_t state_bytes = batch * d_model * d_model * sizeof(float);
+            size_t state_bytes = state_elements * sizeof(float);
             float* d_S = reinterpret_cast<float*>(arena_.allocate(state_bytes));
+            float* d_decay = head_decay ? reinterpret_cast<float*>(arena_.allocate(num_heads * sizeof(float))) : nullptr;
 
 #if defined(USE_CUDA) || defined(USE_HIP)
-            CHECK_GPU_ERROR(gpuMemset(d_S, 0, state_bytes));
+            if (host_state) {
+                CHECK_GPU_ERROR(gpuMemcpy(d_S, host_state, state_bytes, gpuMemcpyHostToDevice));
+            } else {
+                CHECK_GPU_ERROR(gpuMemset(d_S, 0, state_bytes));
+            }
+            if (d_decay) {
+                CHECK_GPU_ERROR(gpuMemcpy(d_decay, host_decay.data(), num_heads * sizeof(float), gpuMemcpyHostToDevice));
+            }
 #else
-            std::memset(d_S, 0, state_bytes);
+            if (host_state) {
+                std::memcpy(d_S, host_state, state_bytes);
+            } else {
+                std::memset(d_S, 0, state_bytes);
+            }
+            if (d_decay) std::memcpy(d_decay, host_decay.data(), num_heads * sizeof(float));
 #endif
 
             size_t saved_offset = arena_.get_offset();
@@ -196,17 +244,16 @@ public:
 #endif
                 }
 
-                py::dict info = get_device_info();
-                bool bf16_supported = info["bfloat16_supported"].cast<bool>();
-                PrecisionMode precision = bf16_supported ? PrecisionMode::BF16 : PrecisionMode::FP32;
-
                 AttentionContext ctx;
                 ctx.Q = { {batch, current_chunk, d_model}, {}, PrecisionMode::FP32, d_Q, true };
                 ctx.K = { {batch, current_chunk, d_model}, {}, PrecisionMode::FP32, d_K, true };
                 ctx.V = { {batch, current_chunk, d_model}, {}, PrecisionMode::FP32, d_V, true };
-                ctx.S = { {batch, d_model, d_model}, {}, precision, d_S, true }; 
+                // The kernels keep the state in float32 whatever the device supports.
+                ctx.S = { {batch * num_heads, head_dim, head_dim}, {}, PrecisionMode::FP32, d_S, true };
                 ctx.O = { {batch, current_chunk, d_model}, {}, PrecisionMode::FP32, d_O, true };
                 ctx.decay_factor = decay_factor;
+                ctx.num_heads = num_heads;
+                ctx.head_decay = d_decay;
 
                 engine_.forward(ctx);
 
@@ -223,6 +270,14 @@ public:
                 }
             }
 
+            if (host_state) {
+#if defined(USE_CUDA) || defined(USE_HIP)
+                CHECK_GPU_ERROR(gpuMemcpy(host_state, d_S, state_bytes, gpuMemcpyDeviceToHost));
+#else
+                std::memcpy(host_state, d_S, state_bytes);
+#endif
+            }
+            }
             return result;
         } catch (const std::exception& e) {
             throw std::runtime_error(std::string("Engine Forward Error: ") + e.what());
@@ -231,28 +286,42 @@ public:
         }
     }
 
+    // Pointers are device pointers on GPU builds. state_ptr (optional) is the persistent
+    // [batch * num_heads, head_dim, head_dim] state, used and updated in place with no copies;
+    // head_decay_ptr (optional) is [num_heads] floats in the same memory space.
     void forward_raw(uintptr_t q_ptr, uintptr_t k_ptr, uintptr_t v_ptr, uintptr_t o_ptr,
-                     size_t batch, size_t seq_len, size_t d_model, float decay_factor = 0.99f) {
+                     size_t batch, size_t seq_len, size_t d_model, float decay_factor = 0.99f,
+                     uintptr_t state_ptr = 0, size_t num_heads = 1, uintptr_t head_decay_ptr = 0) {
+        py::gil_scoped_release nogil;
         std::lock_guard<std::mutex> lock(arena_mutex_);
         try {
             CHECK_GPU_ERROR(gpuSetDevice(device_id_));
-            arena_.reset_head();
-            size_t state_bytes = batch * d_model * d_model * sizeof(float);
-            float* d_S = reinterpret_cast<float*>(arena_.allocate(state_bytes));
+            if (num_heads == 0 || d_model % num_heads != 0) {
+                throw std::runtime_error("d_model must be a positive multiple of num_heads");
+            }
+            const size_t head_dim = d_model / num_heads;
+            const size_t state_bytes = batch * num_heads * head_dim * head_dim * sizeof(float);
 
+            float* d_S = reinterpret_cast<float*>(state_ptr);
+            if (d_S == nullptr) {
+                arena_.reset_head();
+                d_S = reinterpret_cast<float*>(arena_.allocate(state_bytes));
 #if defined(USE_CUDA) || defined(USE_HIP)
-            CHECK_GPU_ERROR(gpuMemset(d_S, 0, state_bytes));
+                CHECK_GPU_ERROR(gpuMemset(d_S, 0, state_bytes));
 #else
-            std::memset(d_S, 0, state_bytes);
+                std::memset(d_S, 0, state_bytes);
 #endif
+            }
 
             AttentionContext ctx;
             ctx.Q = { {batch, seq_len, d_model}, {}, PrecisionMode::FP32, reinterpret_cast<void*>(q_ptr), false };
             ctx.K = { {batch, seq_len, d_model}, {}, PrecisionMode::FP32, reinterpret_cast<void*>(k_ptr), false };
             ctx.V = { {batch, seq_len, d_model}, {}, PrecisionMode::FP32, reinterpret_cast<void*>(v_ptr), false };
             ctx.O = { {batch, seq_len, d_model}, {}, PrecisionMode::FP32, reinterpret_cast<void*>(o_ptr), false };
-            ctx.S = { {batch, d_model, d_model}, {}, PrecisionMode::FP32, d_S, false };
+            ctx.S = { {batch * num_heads, head_dim, head_dim}, {}, PrecisionMode::FP32, d_S, false };
             ctx.decay_factor = decay_factor;
+            ctx.num_heads = num_heads;
+            ctx.head_decay = reinterpret_cast<const float*>(head_decay_ptr);
 
             engine_.forward(ctx);
         } catch (const std::exception& e) {
@@ -265,9 +334,7 @@ public:
                        py::array_t<float, py::array::c_style | py::array::forcecast> K,
                        py::array_t<float, py::array::c_style | py::array::forcecast> V,
                        float decay_factor = 0.99f) {
-        std::lock_guard<std::mutex> lock(arena_mutex_);
         try {
-            CHECK_GPU_ERROR(gpuSetDevice(device_id_));
             py::buffer_info buf_dO = dO.request();
             py::buffer_info buf_Q = Q.request();
             py::buffer_info buf_K = K.request();
@@ -277,18 +344,29 @@ public:
                 throw std::runtime_error("Number of dimensions must be 3 (batch, seq_len, d_model)");
             }
 
+            for (const py::buffer_info* other : {&buf_dO, &buf_K, &buf_V}) {
+                if (other->shape[0] != buf_Q.shape[0] || other->shape[1] != buf_Q.shape[1] ||
+                    other->shape[2] != buf_Q.shape[2]) {
+                    throw std::runtime_error("Shape mismatch between dO, Q, K, V tensors");
+                }
+            }
+
             size_t batch = buf_Q.shape[0];
             size_t seq_len = buf_Q.shape[1];
             size_t d_model = buf_Q.shape[2];
             size_t total_elements = batch * seq_len * d_model;
 
-            float* dQ_data = new float[total_elements];
-            float* dK_data = new float[total_elements];
-            float* dV_data = new float[total_elements];
+            // Owned until the kernel succeeds so a validation error cannot leak them.
+            std::unique_ptr<float[]> dQ_owner(new float[total_elements]);
+            std::unique_ptr<float[]> dK_owner(new float[total_elements]);
+            std::unique_ptr<float[]> dV_owner(new float[total_elements]);
+            float* dQ_data = dQ_owner.get();
+            float* dK_data = dK_owner.get();
+            float* dV_data = dV_owner.get();
 
             float total_d_decay = 0.0f;
             float d_w = 0.0f;
-            float clamped_decay = std::max(std::min(decay_factor, 1.0f - 1e-6f), 1e-6f);
+            float clamped_decay = std::max(std::min(decay_factor, 1.0f - kDecayClampEps), kDecayClampEps);
             float w_val = std::log(clamped_decay / (1.0f - clamped_decay));
 
             subq::AttentionBackwardContext<float> bwd_ctx;
@@ -296,7 +374,6 @@ public:
             bwd_ctx.K = static_cast<const float*>(buf_K.ptr);
             bwd_ctx.V = static_cast<const float*>(buf_V.ptr);
             bwd_ctx.dO = static_cast<const float*>(buf_dO.ptr);
-            bwd_ctx.S = nullptr;
             bwd_ctx.S0 = nullptr;
             bwd_ctx.dQ = dQ_data;
             bwd_ctx.dK = dK_data;
@@ -309,11 +386,16 @@ public:
             bwd_ctx.seq_len = seq_len;
             bwd_ctx.head_dim = d_model;
 
-            engine_.backward(bwd_ctx);
+            {
+                py::gil_scoped_release nogil;
+                std::lock_guard<std::mutex> lock(arena_mutex_);
+                CHECK_GPU_ERROR(gpuSetDevice(device_id_));
+                engine_.backward(bwd_ctx);
+            }
 
-            py::capsule free_dq(dQ_data, [](void *f) { delete[] reinterpret_cast<float*>(f); });
-            py::capsule free_dk(dK_data, [](void *f) { delete[] reinterpret_cast<float*>(f); });
-            py::capsule free_dv(dV_data, [](void *f) { delete[] reinterpret_cast<float*>(f); });
+            py::capsule free_dq(dQ_owner.release(), [](void *f) { delete[] reinterpret_cast<float*>(f); });
+            py::capsule free_dk(dK_owner.release(), [](void *f) { delete[] reinterpret_cast<float*>(f); });
+            py::capsule free_dv(dV_owner.release(), [](void *f) { delete[] reinterpret_cast<float*>(f); });
 
             auto dQ_arr = py::array_t<float>({batch, seq_len, d_model}, dQ_data, free_dq);
             auto dK_arr = py::array_t<float>({batch, seq_len, d_model}, dK_data, free_dk);
@@ -328,6 +410,7 @@ public:
     float backward_raw(uintptr_t do_ptr, uintptr_t q_ptr, uintptr_t k_ptr, uintptr_t v_ptr,
                        uintptr_t dq_ptr, uintptr_t dk_ptr, uintptr_t dv_ptr,
                        size_t batch, size_t seq_len, size_t d_model, float decay_factor = 0.99f) {
+        py::gil_scoped_release nogil;
         std::lock_guard<std::mutex> lock(arena_mutex_);
         try {
             CHECK_GPU_ERROR(gpuSetDevice(device_id_));
@@ -335,7 +418,7 @@ public:
 
             float total_d_decay = 0.0f;
             float d_w = 0.0f;
-            float clamped_decay = std::max(std::min(decay_factor, 1.0f - 1e-6f), 1e-6f);
+            float clamped_decay = std::max(std::min(decay_factor, 1.0f - kDecayClampEps), kDecayClampEps);
             float w_val = std::log(clamped_decay / (1.0f - clamped_decay));
 
 #if defined(USE_CUDA) || defined(USE_HIP)
@@ -357,7 +440,6 @@ public:
             bwd_ctx.K = host_K.data();
             bwd_ctx.V = host_V.data();
             bwd_ctx.dO = host_dO.data();
-            bwd_ctx.S = nullptr;
             bwd_ctx.S0 = nullptr;
             bwd_ctx.dQ = host_dQ.data();
             bwd_ctx.dK = host_dK.data();
@@ -381,7 +463,6 @@ public:
             bwd_ctx.K = reinterpret_cast<const float*>(k_ptr);
             bwd_ctx.V = reinterpret_cast<const float*>(v_ptr);
             bwd_ctx.dO = reinterpret_cast<const float*>(do_ptr);
-            bwd_ctx.S = nullptr;
             bwd_ctx.S0 = nullptr;
             bwd_ctx.dQ = reinterpret_cast<float*>(dq_ptr);
             bwd_ctx.dK = reinterpret_cast<float*>(dk_ptr);
@@ -411,8 +492,9 @@ private:
 
 PYBIND11_MODULE(_C, m) {
     m.doc() = "Sub-Quadratic Audio Transformer Engine C++ backend (_C)";
+    m.attr("DECAY_CLAMP_EPS") = kDecayClampEps;
 
-    m.def("get_device_info", &get_device_info, "Get hardware telemetry info (backend, memory, bfloat16)");
+    m.def("get_device_info", &get_device_info, "Hardware info (backend, architecture, memory, bfloat16_supported = hardware capability only) and compute_precision (always FP32)");
 
     py::class_<SubQEngineWrapper>(m, "SubQEngine")
         .def(py::init<size_t, int>(), 
@@ -422,11 +504,15 @@ PYBIND11_MODULE(_C, m) {
         .def("load", &SubQEngineWrapper::load, py::arg("filepath"), "Load weights from safetensors file")
         .def("forward", &SubQEngineWrapper::forward, 
              py::arg("Q"), py::arg("K"), py::arg("V"), py::arg("decay_factor") = 0.99f,
-             "Execute forward linear attention scan on NumPy arrays")
+             py::arg("state") = py::none(), py::arg("num_heads") = 1, py::arg("head_decay") = py::none(),
+             "Forward linear attention scan on NumPy arrays [batch, seq_len, num_heads * head_dim]. "
+             "state ([batch * num_heads, head_dim, head_dim], float32, C-contiguous) is the initial "
+             "recurrence state and is updated in place; head_decay ([num_heads]) overrides decay_factor.")
         .def("forward_raw", &SubQEngineWrapper::forward_raw,
              py::arg("q_ptr"), py::arg("k_ptr"), py::arg("v_ptr"), py::arg("o_ptr"),
              py::arg("batch"), py::arg("seq_len"), py::arg("d_model"), py::arg("decay_factor") = 0.99f,
-             "Execute zero-copy forward pass on raw device pointers")
+             py::arg("state_ptr") = 0, py::arg("num_heads") = 1, py::arg("head_decay_ptr") = 0,
+             "Execute zero-copy forward pass on raw device pointers; state_ptr persists the recurrence state in place")
         .def("backward", &SubQEngineWrapper::backward,
              py::arg("dO"), py::arg("Q"), py::arg("K"), py::arg("V"), py::arg("decay_factor") = 0.99f,
              "Execute reverse adjoint backward pass returning (dQ, dK, dV, d_decay)")
@@ -449,7 +535,13 @@ PYBIND11_MODULE(_C, m) {
         }, py::arg("samples"), py::arg("timestamp") = 0, "Push raw audio samples into buffer")
         .def("pop_samples", [](AudioStreamBuffer& self, bool block) -> py::object {
             AudioChunk chunk;
-            if (!self.pop(chunk, block)) {
+            bool popped;
+            {
+                // A blocking pop waits on a producer that may be another Python thread.
+                py::gil_scoped_release release;
+                popped = self.pop(chunk, block);
+            }
+            if (!popped) {
                 return py::none();
             }
             py::array_t<float> result(chunk.samples.size());

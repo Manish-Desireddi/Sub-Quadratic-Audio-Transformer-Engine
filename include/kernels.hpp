@@ -7,8 +7,10 @@
 
 #pragma once
 
+#include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 #include <cmath>
 #include <limits>
 
@@ -18,11 +20,24 @@
 
 namespace subq {
 
+// Step count of one scan chunk in the CPU forward pass; also the minimum checkpoint stride of
+// the backward pass. Both recurrences are sequential, so the value affects speed and memory,
+// not results beyond floating-point summation order.
+inline constexpr size_t kAttentionChunkSize = 64;
+
 // True when |x| is zero or subnormal (below the smallest normal value of T).
 // Used to flush underflowing recurrence state while preserving legitimate small values.
+// Decided on the exponent bits rather than a floating-point compare: under fast-math the
+// compiler may lower `abs(x) < min` so that NaN is flushed to zero, hiding poisoned state.
+// NaN and inf have an all-ones exponent, so they are never flushed.
 template <typename T>
 inline bool is_subnormal_or_zero(T x) {
-    return std::abs(x) < std::numeric_limits<T>::min();
+    static_assert(std::is_same_v<T, float> || std::is_same_v<T, double>);
+    if constexpr (std::is_same_v<T, float>) {
+        return (std::bit_cast<std::uint32_t>(x) & 0x7F800000u) == 0u;
+    } else {
+        return (std::bit_cast<std::uint64_t>(x) & 0x7FF0000000000000ull) == 0ull;
+    }
 }
 
 template <typename T>
@@ -31,7 +46,6 @@ struct AttentionBackwardContext {
     const T* __restrict__ K;             // [B, L, D] or [B, H, L, D]
     const T* __restrict__ V;             // [B, L, D] or [B, H, L, D]
     const T* __restrict__ dO;            // [B, L, D] or [B, H, L, D] (incoming grad)
-    const T* __restrict__ S;             // Optional precomputed forward states [B, H, L, D, D] (nullptr if on-the-fly)
     T* __restrict__ dQ;                  // [B, L, D] or [B, H, L, D] (output grad wrt Q)
     T* __restrict__ dK;                  // [B, L, D] or [B, H, L, D] (output grad wrt K)
     T* __restrict__ dV;                  // [B, L, D] or [B, H, L, D] (output grad wrt V)

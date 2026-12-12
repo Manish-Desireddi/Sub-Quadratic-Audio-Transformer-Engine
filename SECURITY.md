@@ -6,8 +6,8 @@ Currently, only the latest release (`main` branch / `v1.x`) receives security up
 
 | Version | Supported          |
 | ------- | ------------------ |
-| v0.1.x  | :white_check_mark: |
-| < 0.1   | :x:                |
+| v1.0.x  | :white_check_mark: |
+| < 1.0   | :x:                |
 
 ## Reporting a Vulnerability
 

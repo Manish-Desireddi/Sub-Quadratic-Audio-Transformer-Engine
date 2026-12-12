@@ -6,6 +6,7 @@
  */
 
 #include "attention.hpp"
+#include "attention_validation.hpp"
 #include "kernels.hpp"
 #include "gpu_macros.hpp"
 #include <cmath>
@@ -39,6 +40,15 @@ inline T sigmoid_val(T w) {
     return static_cast<T>(1) / (static_cast<T>(1) + std::exp(-w));
 }
 
+// Checkpoint stride for the backward scan. Boundary states cost (T/c + 1) * D^2 and the
+// per-chunk scratch costs c * D^2, so total memory is minimised at c = sqrt(T). The floor keeps
+// short sequences on the original stride; the cap bounds the scratch at 1024 * D^2 elements.
+// The stride only decides what is stored versus recomputed; gradients do not depend on it.
+inline size_t checkpoint_stride(size_t seq_len) {
+    const size_t root = static_cast<size_t>(std::ceil(std::sqrt(static_cast<double>(seq_len))));
+    return std::clamp(root, subq::kAttentionChunkSize, size_t{1024});
+}
+
 } // anonymous namespace
 
 template <typename T>
@@ -67,12 +77,13 @@ void subquadratic_attention_backward(AttentionBackwardContext<T>& ctx) {
     T total_d_gamma = static_cast<T>(0);
 
     // Chunkwise on-the-fly recomputation configuration
-    constexpr size_t CHUNK_SIZE = 64;
+    const size_t CHUNK_SIZE = checkpoint_stride(T_len);
     const size_t num_chunks = (T_len + CHUNK_SIZE - 1) / CHUNK_SIZE;
 
-    // State boundaries across chunks: only (num_chunks + 1) * D * D elements (O(T / C))
+    // State boundaries across chunks: (num_chunks + 1) * D * D elements, O(T / C) in the stride.
     std::vector<T> S_boundaries((num_chunks + 1) * D * D, static_cast<T>(0));
-    // Fixed-size chunk state scratch: strictly O(1) memory bounded by C * D * D
+    // Chunk state scratch: C * D * D elements. With C ~ sqrt(T) total memory is O(sqrt(T) * D^2),
+    // not O(1); recomputation keeps the extra work at one more forward pass.
     std::vector<T> S_chunk(CHUNK_SIZE * D * D, static_cast<T>(0));
     std::vector<T> S_curr(D * D, static_cast<T>(0));
     std::vector<T> Gamma(D * D, static_cast<T>(0));
@@ -93,7 +104,6 @@ void subquadratic_attention_backward(AttentionBackwardContext<T>& ctx) {
             } else {
                 std::fill(S_curr.begin(), S_curr.end(), static_cast<T>(0));
             }
-            std::fill(S_boundaries.begin(), S_boundaries.end(), static_cast<T>(0));
 
             for (size_t c = 0; c < num_chunks; ++c) {
                 const size_t c_start = c * CHUNK_SIZE;
@@ -251,115 +261,25 @@ template void subquadratic_attention_backward<double>(AttentionBackwardContext<d
 template void run_attention_backward_raw<float>(AttentionBackwardContext<float>& ctx);
 template void run_attention_backward_raw<double>(AttentionBackwardContext<double>& ctx);
 
-#if defined(USE_CUDA) || defined(USE_HIP)
-__global__ void causal_linear_attention_backward_kernel(
-    const float* __restrict__ Q,
-    const float* __restrict__ K,
-    const float* __restrict__ V,
-    const float* __restrict__ dO,
-    float* __restrict__ dQ,
-    float* __restrict__ dK,
-    float* __restrict__ dV,
-    int batch, int seq_len, int d_model, float decay_factor
-) {
-    int b = blockIdx.x;
-    int j = threadIdx.x;
-    if (j >= d_model) return;
-
-    extern __shared__ float shared_mem[];
-    float* shared_q = shared_mem;
-    float* shared_k = shared_mem + d_model;
-    float* shared_do = shared_mem + 2 * d_model;
-
-    int qkv_base = b * seq_len * d_model;
-
-    for (int t = 0; t < seq_len; ++t) {
-        int qkv_offset = qkv_base + t * d_model;
-        float q_val = Q[qkv_offset + j];
-        float k_val = K[qkv_offset + j];
-        float do_val = dO[qkv_offset + j];
-
-        shared_q[j] = (q_val > 0.0f) ? (q_val + 1.0f) : expf(q_val);
-        shared_k[j] = (k_val > 0.0f) ? (k_val + 1.0f) : expf(k_val);
-        shared_do[j] = do_val;
-        __syncthreads();
-
-        float dphi_q_val = (q_val > 0.0f) ? 1.0f : expf(q_val);
-        float dphi_k_val = (k_val > 0.0f) ? 1.0f : expf(k_val);
-
-        dQ[qkv_offset + j] = shared_do[j] * dphi_q_val;
-        dK[qkv_offset + j] = shared_do[j] * dphi_k_val;
-        dV[qkv_offset + j] = shared_k[j] * shared_do[j];
-        __syncthreads();
-    }
-}
-#endif
 
 } // namespace subq
 
 void run_attention_backward(AttentionContext& ctx) {
-    size_t batch = ctx.Q.dimensions[0];
-    size_t seq_len = ctx.Q.dimensions[1];
-    size_t d_model = ctx.Q.dimensions[2];
+    subq::validate_attention_context(ctx, "run_attention_backward", /*requires_state=*/false);
+    if (ctx.num_heads != 1) {
+        throw std::invalid_argument("run_attention_backward: multi-head contexts are forward-only; use AttentionBackwardContext");
+    }
 
 #if defined(USE_CUDA) || defined(USE_HIP)
-    size_t total_elements = batch * seq_len * d_model;
-    size_t total_bytes = total_elements * sizeof(float);
-
-    float* dev_Q = static_cast<float*>(ctx.Q.data);
-    float* dev_K = static_cast<float*>(ctx.K.data);
-    float* dev_V = static_cast<float*>(ctx.V.data);
-    float* dev_dO = static_cast<float*>(ctx.O.data);
-
-    bool need_host_stage = ctx.Q.is_on_host;
-    if (need_host_stage) {
-        CHECK_GPU_ERROR(gpuMalloc(reinterpret_cast<void**>(&dev_Q), total_bytes));
-        CHECK_GPU_ERROR(gpuMalloc(reinterpret_cast<void**>(&dev_K), total_bytes));
-        CHECK_GPU_ERROR(gpuMalloc(reinterpret_cast<void**>(&dev_V), total_bytes));
-        CHECK_GPU_ERROR(gpuMalloc(reinterpret_cast<void**>(&dev_dO), total_bytes));
-        CHECK_GPU_ERROR(gpuMemcpy(dev_Q, ctx.Q.data, total_bytes, gpuMemcpyHostToDevice));
-        CHECK_GPU_ERROR(gpuMemcpy(dev_K, ctx.K.data, total_bytes, gpuMemcpyHostToDevice));
-        CHECK_GPU_ERROR(gpuMemcpy(dev_V, ctx.V.data, total_bytes, gpuMemcpyHostToDevice));
-        CHECK_GPU_ERROR(gpuMemcpy(dev_dO, ctx.O.data, total_bytes, gpuMemcpyHostToDevice));
-    }
-
-    float* dQ = nullptr;
-    float* dK = nullptr;
-    float* dV = nullptr;
-
-    CHECK_GPU_ERROR(gpuMalloc(reinterpret_cast<void**>(&dQ), total_bytes));
-    CHECK_GPU_ERROR(gpuMalloc(reinterpret_cast<void**>(&dK), total_bytes));
-    CHECK_GPU_ERROR(gpuMalloc(reinterpret_cast<void**>(&dV), total_bytes));
-
-    int threads = static_cast<int>(d_model);
-    int blocks = static_cast<int>(batch);
-    int shared_mem_size = static_cast<int>(3 * d_model * sizeof(float));
-
-    subq::causal_linear_attention_backward_kernel<<<blocks, threads, shared_mem_size>>>(
-        dev_Q, dev_K, dev_V, dev_dO, dQ, dK, dV,
-        static_cast<int>(batch), static_cast<int>(seq_len), static_cast<int>(d_model), ctx.decay_factor
-    );
-    CHECK_GPU_ERROR(gpuGetLastError());
-    CHECK_GPU_ERROR(gpuDeviceSynchronize());
-
-    if (need_host_stage) {
-        CHECK_GPU_ERROR(gpuMemcpy(ctx.Q.data, dQ, total_bytes, gpuMemcpyDeviceToHost));
-        CHECK_GPU_ERROR(gpuMemcpy(ctx.K.data, dK, total_bytes, gpuMemcpyDeviceToHost));
-        CHECK_GPU_ERROR(gpuMemcpy(ctx.V.data, dV, total_bytes, gpuMemcpyDeviceToHost));
-        CHECK_GPU_ERROR(gpuFree(dev_Q));
-        CHECK_GPU_ERROR(gpuFree(dev_K));
-        CHECK_GPU_ERROR(gpuFree(dev_V));
-        CHECK_GPU_ERROR(gpuFree(dev_dO));
-    } else {
-        CHECK_GPU_ERROR(gpuMemcpy(ctx.Q.data, dQ, total_bytes, gpuMemcpyDeviceToDevice));
-        CHECK_GPU_ERROR(gpuMemcpy(ctx.K.data, dK, total_bytes, gpuMemcpyDeviceToDevice));
-        CHECK_GPU_ERROR(gpuMemcpy(ctx.V.data, dV, total_bytes, gpuMemcpyDeviceToDevice));
-    }
-
-    CHECK_GPU_ERROR(gpuFree(dQ));
-    CHECK_GPU_ERROR(gpuFree(dK));
-    CHECK_GPU_ERROR(gpuFree(dV));
+    // The previous GPU path launched a kernel that ignored the recurrence and returned
+    // elementwise gradients (dQ = dO*phi'(Q), ...), i.e. silently wrong results. Until a
+    // real GPU backward exists this fails loudly, matching run_attention_backward_ex.
+    throw std::runtime_error("run_attention_backward: GPU backward is not implemented");
 #else
+    const size_t batch = ctx.Q.dimensions[0];
+    const size_t seq_len = ctx.Q.dimensions[1];
+    const size_t d_model = ctx.Q.dimensions[2];
+
     // Deprecated in-place contract: dO is read from ctx.O and the gradients overwrite Q/K/V.
     // New code should call run_attention_backward_ex, which keeps inputs intact.
     // The initial recurrence state is assumed to be zero (matches the Python bindings).
@@ -378,6 +298,13 @@ void run_attention_backward(AttentionContext& ctx) {
 
 void run_attention_backward_ex(const AttentionContext& ctx, float* dQ, float* dK, float* dV,
                                float* d_gamma, const float* S0) {
+    subq::validate_attention_context(ctx, "run_attention_backward_ex", /*requires_state=*/false);
+    if (ctx.num_heads != 1) {
+        throw std::invalid_argument("run_attention_backward_ex: multi-head contexts are forward-only; use AttentionBackwardContext");
+    }
+    if (dQ == nullptr || dK == nullptr || dV == nullptr) {
+        throw std::invalid_argument("run_attention_backward_ex: gradient output pointers must not be null");
+    }
 #if defined(USE_CUDA) || defined(USE_HIP)
     (void)ctx; (void)dQ; (void)dK; (void)dV; (void)d_gamma; (void)S0;
     throw std::runtime_error("run_attention_backward_ex: GPU backward is not implemented");
@@ -403,7 +330,6 @@ void run_attention_backward_ex(const AttentionContext& ctx, float* dQ, float* dK
     bwd_ctx.K = static_cast<const float*>(ctx.K.data);
     bwd_ctx.V = static_cast<const float*>(ctx.V.data);
     bwd_ctx.dO = static_cast<const float*>(ctx.O.data);  // incoming gradient travels in ctx.O
-    bwd_ctx.S = nullptr;
     bwd_ctx.S0 = S0;
     bwd_ctx.dQ = dQ;
     bwd_ctx.dK = dK;

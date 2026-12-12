@@ -1,60 +1,61 @@
-# Contributing to the Sub-Quadratic Engine
+# Contributing
 
-First, thank you for considering contributing! Building a sub-quadratic, lock-free, zero-copy architecture is difficult, and we rely on elite engineers like you to push the boundaries of what is possible on bare-metal hardware.
+## Build locally
 
-## How to Build the Engine Locally
+### Prerequisites
+- **CMake** `>= 3.24`
+- A C++20 compiler: MSVC on Windows, GCC or Clang on Linux
+- **Python 3.10+**
+- Optional: the CUDA Toolkit (NVIDIA) or ROCm (AMD). Without one the build uses the CPU path.
 
-To contribute, you'll need to compile the C++ engine and the Python FFI bindings from source.
-
-### 1. Prerequisites
-- **CMake** `^3.15`
-- **Compiler:** MSVC (Windows) or GCC/Clang (Linux)
-- **CUDA Toolkit** (for NVIDIA) OR **ROCm** (for AMD)
-- **Python 3.10+** (with `pybind11` and `numpy`)
-
-### 2. Setup the Environment
-We strongly enforce using isolated Python virtual environments to prevent dependency corruption.
+### Environment
 ```bash
 git clone https://github.com/Manish-Desireddi/Sub-Quadratic-Audio-Transformer-Engine.git
 cd Sub-Quadratic-Audio-Transformer-Engine
-
-# Create and activate a Virtual Environment
 python -m venv venv
-# On Windows:
-venv\Scripts\activate
-# On Linux/MacOS:
-source venv/bin/activate
+venv\Scripts\activate        # Windows; use `source venv/bin/activate` elsewhere
+pip install scikit-build-core pybind11
+pip install -e ".[test]"
 ```
 
-### 3. Compile and Install
+On a machine with a CUDA toolkit but no GPU (containers, CI), pass the target architectures instead of the default `native`:
 ```bash
-pip install setuptools pybind11 numpy torch pytest
-pip install -e .
+pip install -e ".[test]" -C cmake.define.SUBQ_CUDA_ARCHITECTURES="75;86"
 ```
 
-### 4. Run Tests
-Before submitting a PR, ensure all tests pass. You must run the standard validation suite, including the fuzzing payload validations and continuous endurance streams:
+## Tests
+
+C++ (Catch2, built with the project):
 ```bash
-python -m pytest tests/test_fuzz.py tests/test_endurance.py tests/test_benchmarks.py -v
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release
+ctest --test-dir build -C Release --output-on-failure
 ```
 
-## Formatting Rules
-
-We strictly enforce formatting rules to maintain a pristine, highly-readable codebase. PRs will be automatically rejected by CI if they do not comply with the following:
-
-### C++ Code (`clang-format`)
-All files in `src/`, `include/`, and `python/bindings.cpp` must be formatted using `clang-format`.
+Python:
 ```bash
-clang-format -i src/*.cpp include/*.h
+python -m pytest tests/ --ignore=tests/test_quadratic.py
 ```
 
-### Python Code (`ruff`)
-All Python code must be formatted and linted with `ruff`.
+- `tests/e2e` drives the compiled `subq_cli`; those tests skip when the binary is not in `build/`, `build/Release/` or on `PATH`.
+- `tests/test_benchmarks.py` and `tests/test_equivalence.py` need `python tests/download_audio.py` first (a public speech sample, fetched over the network).
+- `tests/test_quadratic.py` is a demonstration that exhausts memory on purpose and is excluded from CI.
+
+Sanitizers and fuzzers (Clang):
 ```bash
-pip install ruff
-ruff check . --fix
-ruff format .
+cmake -B build-san -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DFORCE_CPU=ON -DSUBQ_ENABLE_SANITIZERS=ON -DSUBQ_BUILD_FUZZERS=ON
+cmake --build build-san && ctest --test-dir build-san --output-on-failure
 ```
 
-## Architecture Context
-If you are contributing to the core math engine, please read [Architecture.md](Architecture.md) first. You must understand the Memory Arena allocator and the $O(N)$ Causal Associative Scan logic before altering the CUDA/HIP hybrid macros.
+Scripts under `python/` (`benchmark.py`, `inference.py`), `benchmarks/` and `notebooks/` are examples and are not run by CI.
+
+## Change rules
+
+- A behaviour change comes with a test that failed before it.
+- Anything that changes a documented number, claim or default updates the README and, if it is a design decision, an ADR in `docs/adr/`. `tests/test_docs_consistency.py` guards the mechanical parts.
+- Keep the release version identical in `pyproject.toml`, `python/subq_audio/__init__.py`, `CHANGELOG.md` and `src/main.cpp`; `tests/test_version_consistency.py` checks it.
+- There is no formatter configuration in the repository and CI does not enforce style. Match the surrounding code.
+
+## Architecture context
+
+Read [Architecture.md](Architecture.md) and the ADRs in [docs/adr](docs/adr/README.md) before changing the kernels, the memory arena or the wire protocol.

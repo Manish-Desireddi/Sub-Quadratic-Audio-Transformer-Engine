@@ -55,7 +55,7 @@ enum class AudioPayloadFormat : uint16_t {
  * @brief Configuration parameters for network streaming ingestion.
  */
 struct NetworkStreamConfig {
-    std::string host = "0.0.0.0";      ///< Listen address (server) or target host (client)
+    std::string host = "127.0.0.1";    ///< Listen address; loopback by default, expose explicitly
     uint16_t port = 8080;               ///< WebSocket TCP port
     std::string endpoint = "/audio";    ///< WebSocket URL endpoint / path
     size_t sample_rate = 24000;         ///< Default audio sample rate in Hz
@@ -64,7 +64,11 @@ struct NetworkStreamConfig {
     bool enable_ssl = false;            ///< Enable TLS / WSS encryption
     std::string ssl_cert_path = "";     ///< Path to TLS certificate (server)
     std::string ssl_key_path = "";      ///< Path to TLS private key (server)
-    bool raw_pcm_fallback = true;       ///< Allow unheadered raw PCM frames
+    bool raw_pcm_fallback = false;      ///< Accept unheadered raw PCM frames (no rate/sequence validation)
+    std::string auth_token = "";        ///< If non-empty, clients must send "Authorization: Bearer <token>"
+    size_t max_connections = 16;        ///< Concurrent client cap enforced by the server
+    size_t idle_timeout_ms = 30000;     ///< Close clients that send no data for this long; 0 disables
+    bool debug = false;                 ///< Verbose per-event logging (also enabled by DEBUG=1 or LOG_LEVEL=debug)
 };
 
 /**
@@ -77,6 +81,10 @@ struct NetworkIngestStats {
     uint64_t out_of_order_packets = 0;  ///< Out-of-order sequence arrivals
     uint64_t malformed_packets = 0;     ///< Malformed or corrupted frames rejected
     uint64_t client_connections = 0;    ///< Total active/historical client connections
+    uint64_t unauthorized_connections = 0; ///< Clients closed for a missing or wrong token
+    uint64_t idle_disconnects = 0;      ///< Clients closed by the idle timeout
+    uint64_t active_connections = 0;    ///< Clients currently connected (gauge)
+    uint64_t ring_overwrites = 0;       ///< Chunks evicted from the target ring because it was full
 };
 
 /**
@@ -124,12 +132,35 @@ public:
      * @brief Get comprehensive diagnostic telemetry.
      */
     virtual NetworkIngestStats get_stats() const = 0;
+
+    /**
+     * @brief Run one binary frame through the exact decode/validation path used for
+     *        WebSocket messages. Never throws on malformed input; bad frames are counted.
+     */
+    virtual void ingest_frame(const uint8_t* data, size_t size) = 0;
 };
+
+/**
+ * @brief Populate host, port, endpoint and TLS flag of `config` from a ws:// or wss:// URL.
+ *
+ * The receiver is a server, so the URL names the address to listen on. `config`
+ * is modified only on success; on failure `error` describes the problem.
+ * IPv6 literals and userinfo are not supported.
+ */
+bool apply_listen_url(const std::string& url, NetworkStreamConfig& config, std::string& error);
 
 /**
  * @brief Factory function creating a WebSocket audio receiver instance.
  * @return std::unique_ptr to INetworkAudioReceiver implementation.
  */
 std::unique_ptr<INetworkAudioReceiver> create_websocket_receiver();
+
+/**
+ * @brief Create a receiver that decodes frames into `target_buffer` with no socket.
+ *
+ * It is active immediately and driven by ingest_frame(); used by fuzzers and tests.
+ */
+std::unique_ptr<INetworkAudioReceiver> create_frame_decoder(const NetworkStreamConfig& config,
+                                                            AudioStreamBuffer& target_buffer);
 
 } // namespace subq

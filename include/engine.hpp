@@ -17,6 +17,4 @@ public:
     void backward(AttentionContext& ctx);
     void backward(subq::AttentionBackwardContext<float>& ctx);
     void backward(subq::AttentionBackwardContext<double>& ctx);
-private:
-    MemoryArena& arena_;
 };

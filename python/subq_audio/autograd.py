@@ -289,6 +289,24 @@ def _raw_chunkwise_backward(
     return dphi_q, dphi_k, dv, dlog_gamma
 
 
+# Tokens handed to the scan at once when no gradient is needed. The scan's intermediates grow
+# with this value, not with the sequence length, so inference memory stays flat.
+DEFAULT_INFERENCE_SEGMENT = 2048
+
+
+def _expand_log_gamma(decay_w: torch.Tensor, B: int, H: int, T: int) -> torch.Tensor:
+    """log(sigmoid(w)) broadcast to [B, H, T] from the supported decay layouts."""
+    if decay_w.ndim == 0:
+        return -F.softplus(-decay_w).view(1, 1, 1).expand(B, H, T)
+    if decay_w.ndim == 1:
+        shape = (1, H, 1) if decay_w.shape[0] == H else (1, 1, -1)
+        return -F.softplus(-decay_w).view(*shape).expand(B, H, T)
+    if decay_w.ndim == 2:
+        shape = (B, 1, T) if decay_w.shape[1] == T else (B, H, 1)
+        return -F.softplus(-decay_w).view(*shape).expand(B, H, T)
+    return -F.softplus(-decay_w).expand(B, H, T)
+
+
 def _single_direction_causal_scan(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -297,48 +315,29 @@ def _single_direction_causal_scan(
     past_state: Optional[Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]] = None,
     chunk_size: int = 64,
     valid_mask: Optional[torch.Tensor] = None,
+    segment_size: Optional[int] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """
     Core causal chunkwise scan engine with D^{-0.5} query scaling and running denominator normalizer Z_t.
     Ensures unit-scale output activations bounded as convex combinations of V.
+
+    The numerator and the denominator are one scan over [V | 1]. Without a gradient the sequence
+    is processed in segments of `segment_size` tokens (default DEFAULT_INFERENCE_SEGMENT, 0 for a
+    single pass) with the state carried between them.
     """
     B, H, T, D = q.shape
+    Dv = v.shape[-1]
     scale = 1.0 / math.sqrt(D)
-    phi_q = feature_map(q) * scale
-    phi_k = feature_map(k)
+
+    # Half-precision activations are read as is, but the recurrence accumulates in float32:
+    # in fp16 the state saturates at 65504 and loses small contributions on long sequences.
+    cdt = torch.float32 if q.dtype in (torch.float16, torch.bfloat16) else q.dtype
 
     if not isinstance(decay_w, torch.Tensor):
-        decay_w_t = torch.tensor(decay_w, dtype=q.dtype, device=q.device)
+        decay_w_t = torch.tensor(decay_w, dtype=cdt, device=q.device)
     else:
-        decay_w_t = decay_w.to(dtype=q.dtype, device=q.device)
-
-    if decay_w_t.ndim == 0:
-        log_gamma = -F.softplus(-decay_w_t).view(1, 1, 1).expand(B, H, T)
-    elif decay_w_t.ndim == 1:
-        if decay_w_t.shape[0] == H:
-            log_gamma = -F.softplus(-decay_w_t).view(1, H, 1).expand(B, H, T)
-        else:
-            log_gamma = -F.softplus(-decay_w_t).view(1, 1, -1).expand(B, H, T)
-    elif decay_w_t.ndim == 2:
-        if decay_w_t.shape[1] == T:
-            log_gamma = -F.softplus(-decay_w_t).view(B, 1, T).expand(B, H, T)
-        else:
-            log_gamma = -F.softplus(-decay_w_t).view(B, H, 1).expand(B, H, T)
-    elif decay_w_t.ndim == 3:
-        if decay_w_t.shape == (B, H, T):
-            log_gamma = -F.softplus(-decay_w_t)
-        else:
-            log_gamma = -F.softplus(-decay_w_t).expand(B, H, T)
-    else:
-        log_gamma = -F.softplus(-decay_w_t).expand(B, H, T)
-
-    # Padding mask protection
-    if valid_mask is not None:
-        vm = valid_mask.expand(B, H, T, 1)
-        phi_k = phi_k * vm
-        v = v * vm
-        vm_2d = valid_mask.squeeze(-1).expand(B, H, T)
-        log_gamma = torch.where(vm_2d > 0, log_gamma, torch.zeros_like(log_gamma))
+        decay_w_t = decay_w.to(dtype=cdt, device=q.device)
+    log_gamma = _expand_log_gamma(decay_w_t, B, H, T)
 
     # Parse past state
     S_past = None
@@ -350,28 +349,66 @@ def _single_direction_causal_scan(
     elif isinstance(past_state, torch.Tensor):
         S_past = past_state
         Z_past = getattr(past_state, "Z", None)
+        # The normalizer rides along as a Python attribute, which clone(), to(), index_select()
+        # and serialization drop. Restarting it at zero beside a carried numerator gives wrong
+        # outputs without any error, so refuse unless the state is genuinely empty.
+        if Z_past is None and bool(past_state.any()):
+            raise ValueError(
+                "past_state has lost its normalizer; pass the state object returned by the "
+                "previous call or the pair (state, state.Z)"
+            )
 
-    # Compute numerator N
-    N, S_next = _raw_chunkwise_scan(
-        phi_q, phi_k, v, log_gamma, past_state=S_past, chunk_size=chunk_size
+    state = None
+    if S_past is not None:
+        if Z_past is None:
+            Z_past = torch.zeros(S_past.shape[:-1] + (1,), dtype=S_past.dtype, device=S_past.device)
+        state = torch.cat([S_past.to(cdt), Z_past.to(cdt)], dim=-1)
+
+    needs_grad = torch.is_grad_enabled() and any(
+        t.requires_grad for t in (q, k, v, decay_w_t)
     )
+    seg = DEFAULT_INFERENCE_SEGMENT if segment_size is None else segment_size
+    if needs_grad or seg <= 0 or seg >= T:
+        seg = T
+    else:
+        seg = max(chunk_size, (seg // chunk_size) * chunk_size)
 
-    # Compute denominator Z with ones
-    v_one = torch.ones((B, H, T, 1), dtype=q.dtype, device=q.device)
-    if valid_mask is not None:
-        v_one = v_one * valid_mask.expand(B, H, T, 1)
-    Z_vec, Z_state = _raw_chunkwise_scan(
-        phi_q, phi_k, v_one, log_gamma, past_state=Z_past, chunk_size=chunk_size
-    )
+    out = None
+    for start in range(0, T, seg):
+        end = min(start + seg, T)
+        q_s = q[:, :, start:end].to(cdt)
+        k_s = k[:, :, start:end].to(cdt)
+        v_s = v[:, :, start:end].to(cdt)
+        lg_s = log_gamma[:, :, start:end]
+        phi_q = feature_map(q_s) * scale
+        phi_k = feature_map(k_s)
+        ones = torch.ones((B, H, end - start, 1), dtype=cdt, device=q.device)
 
-    Z_clamped = torch.clamp(Z_vec, min=1e-5)
-    out = N / Z_clamped
+        vm = None
+        if valid_mask is not None:
+            vm = valid_mask[:, :, start:end].expand(B, H, end - start, 1).to(cdt)
+            phi_k = phi_k * vm
+            v_s = v_s * vm
+            ones = ones * vm
+            lg_s = torch.where(vm.squeeze(-1) > 0, lg_s, torch.zeros_like(lg_s))
 
-    if valid_mask is not None:
-        out = out * valid_mask.expand_as(out)
+        scanned, state = _raw_chunkwise_scan(
+            phi_q, phi_k, torch.cat([v_s, ones], dim=-1), lg_s, past_state=state, chunk_size=chunk_size
+        )
+        seg_out = scanned[..., :Dv] / torch.clamp(scanned[..., Dv:], min=1e-5)
+        if vm is not None:
+            seg_out = seg_out * vm
 
+        if seg == T:
+            out = seg_out.to(q.dtype)
+        else:
+            if out is None:
+                out = torch.empty((B, H, T, Dv), dtype=q.dtype, device=seg_out.device)
+            out[:, :, start:end] = seg_out.to(q.dtype)
+
+    S_next = state[..., :Dv].contiguous()
     # Attach normalizer state Z to matrix state S for seamless O(1) caching
-    setattr(S_next, "Z", Z_state)
+    setattr(S_next, "Z", state[..., Dv:].contiguous())
 
     return out.contiguous(), S_next
 
@@ -385,6 +422,7 @@ def chunkwise_flash_linear_attention(
     chunk_size: int = 64,
     attention_mask: Optional[torch.Tensor] = None,
     is_causal: bool = True,
+    segment_size: Optional[int] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """
     Vectorized Chunkwise Parallel Flash Linear Attention.
@@ -402,13 +440,15 @@ def chunkwise_flash_linear_attention(
 
     if is_causal:
         out, next_state = _single_direction_causal_scan(
-            q, k, v, decay_w, past_state=past_state, chunk_size=chunk_size, valid_mask=valid_mask
+            q, k, v, decay_w, past_state=past_state, chunk_size=chunk_size, valid_mask=valid_mask,
+            segment_size=segment_size,
         )
     else:
         # Bidirectional scan for non-causal encoder blocks (e.g. WhisperEncoder, BertModel)
         # 1. Forward scan (past-to-present)
         out_fwd, next_state = _single_direction_causal_scan(
-            q, k, v, decay_w, past_state=past_state, chunk_size=chunk_size, valid_mask=valid_mask
+            q, k, v, decay_w, past_state=past_state, chunk_size=chunk_size, valid_mask=valid_mask,
+            segment_size=segment_size,
         )
 
         # 2. Reverse scan (future-to-past)
@@ -419,7 +459,8 @@ def chunkwise_flash_linear_attention(
         vm_rev = torch.flip(valid_mask, dims=[2]) if valid_mask is not None else None
 
         out_bwd_raw, _ = _single_direction_causal_scan(
-            q_rev, k_rev, v_rev, decay_w_rev, past_state=None, chunk_size=chunk_size, valid_mask=vm_rev
+            q_rev, k_rev, v_rev, decay_w_rev, past_state=None, chunk_size=chunk_size, valid_mask=vm_rev,
+            segment_size=segment_size,
         )
         out_bwd = torch.flip(out_bwd_raw, dims=[2])
 

@@ -1,74 +1,68 @@
-# Architecture Deep Dive: Sub-Quadratic Audio Transformer Engine
+# Architecture: Sub-Quadratic Audio Transformer Engine
 
-This document explains the core mathematical theories and hardware optimizations that enable this engine to achieve true $O(N)$ linear complexity, allowing for infinite context streaming of real-time audio.
+This document describes what the code does. Decisions and their reasons are in [docs/adr](docs/adr/README.md); where this text and an ADR disagree, fix this text.
 
-## 1. The $O(N^2)$ Problem
+## 1. The quadratic problem
 
-Standard Transformers use Scaled Dot-Product Attention:
+Scaled dot-product attention computes
+
 ```math
 \text{Attention}(Q, K, V) = \text{softmax}\left(\frac{QK^T}{\sqrt{d}}\right)V
 ```
 
-For a sequence of length $N$, the $N \times N$ attention matrix $QK^T$ requires $O(N^2)$ memory and compute. When dealing with continuous human speech (often sampled at 16kHz or 44.1kHz), $N$ grows massively. A mere 10 seconds of audio results in hundreds of thousands of tokens. Computing $O(N^2)$ on this scale causes immediate Out-Of-Memory (OOM) errors on any consumer GPU.
+The $N \times N$ score matrix costs $O(N^2)$ memory and compute. Audio at 16 kHz or 44.1 kHz yields long sequences, so the matrix does not fit on a small GPU.
 
-## 2. The Sub-Quadratic $O(N)$ Solution: Causal Associative Scan
+## 2. Linear attention as a recurrence
 
-To eliminate the $O(N^2)$ bottleneck, we remove the non-linear softmax operation and replace it with a positive feature map. Specifically, we apply:
+Replacing softmax with the positive feature map $\phi(x) = \text{ELU}(x) + 1$ lets us reorder $(\phi(Q)\phi(K)^T)V$ into $\phi(Q)(\phi(K)^T V)$. For causal attention this becomes a recurrence over a fixed-size state:
+
 ```math
-\phi(x) = \text{ELU}(x) + 1
+S_t = \gamma S_{t-1} + \phi(K_t)^T V_t, \qquad O_t = \phi(Q_t)\, S_t
 ```
 
-**Kernel Fusion:** To maximize memory bandwidth, the $\text{ELU}(x) + 1$ activation is mathematically fused directly into the main linear attention CUDA/HIP kernels. The tensors remain in L1 SRAM registers without requiring intermediate VRAM global read/writes, bypassing memory-bound bottlenecks.
+`S` is $d_h \times d_h$ per head ($d_h = d_{model} / \text{heads}$), row = key feature, column = value feature. $\gamma \in [0, 1]$ is the decay; the state is updated before the read, so the current token has weight 1. Cost is $O(N \cdot d_h \cdot d_{model})$, linear in $N$. The invariants are in [ADR-0006](docs/adr/0006-attention-recurrence-invariants.md).
 
-By applying $\phi$ independently to $Q$ and $K$, we can leverage the **associative property of matrix multiplication**. Instead of computing $(Q K^T) V$, we compute $Q (K^T V)$.
+The $\text{ELU}(x) + 1$ map is applied inside the scan kernels, so no intermediate tensor is written.
 
-### The Recurrent State
-For causal masking (where token $t$ can only attend to tokens $\le t$), we maintain a running accumulation state $S_t$:
-```math
-S_t = S_{t-1} + K_t^T V_t
-```
-```math
-Z_t = Z_{t-1} + K_t^T
-```
+### Two operators
 
-The output at step $t$ is then simply:
-```math
-O_t = \frac{Q_t S_t}{Q_t Z_t}
-```
+The C++ kernels compute the recurrence above, unnormalised, in float32. The PyTorch layer (`SubQLinearAttention`) computes a normalised variant: $\phi(Q)$ is scaled by $d^{-1/2}$ and divided by a clamped running denominator $Z_t = \gamma Z_{t-1} + \phi(K_t)^T$. They are different operators on purpose ([ADR-0007](docs/adr/0007-engine-scope-and-streaming.md), decision 6).
 
-This state $S_t$ has a fixed size of $d \times d$ (where $d$ is the model dimension). We process the sequence token-by-token (or block-by-block), resulting in strictly $O(N \cdot d^2)$ complexity. Since $d$ is a constant, the complexity is **linear $O(N)$**.
+### State and streaming
 
-## 3. GPU Memory Arena (VRAM Allocator)
+The state is an explicit argument (`AttentionContext::S`; `state` in the Python bindings). Feeding a long sequence in pieces and carrying the state gives the same result as one pass, so memory for the state does not depend on the sequence length. Memory for one call still holds that call's Q, K, V and O. The CLI therefore caps a chunk at `AUDIO_CHUNK_CAPACITY` (16,384 samples).
 
-To prevent the overhead of dynamic `cudaMalloc` / `hipMalloc` calls during the high-speed forward pass, the engine utilizes a **Pre-allocated Memory Arena**.
+On the PyTorch side, inference without autograd runs the scan in 2048-token segments with the state carried across them, and `SubQAudioModel.stream` also carries per-layer state and an incremental convolutional frontend, so activation memory is bounded by the chunk size.
 
-1. **Initialization:** A massive chunk of raw contiguous VRAM is allocated when the engine boots.
-2. **Pointer Bumping:** Allocations within the engine simply advance an atomic pointer offset (`offset += bytes`).
-3. **Lock-Free Zero-Overhead:** This guarantees instantaneous allocation (nanosecond level) without OS-level locks.
+## 3. Backends
 
-## 4. Zero-Copy `mmap` Ingestion
+| Backend | Forward | Backward |
+| :--- | :--- | :--- |
+| CPU | chunked scan, 64-token chunks | yes, checkpointed |
+| CUDA | chunk-parallel scan | not implemented (throws) |
+| HIP | same sources as CUDA through `gpu_macros.hpp`; not exercised in this repository | not implemented (throws) |
 
-Model weights (via `.safetensors`) and audio streams bypass standard CPU-to-GPU PCIe bottlenecks:
-- The `.safetensors` binary block is directly memory-mapped (`mmap`) into the host page-locked RAM.
-- A single DMA (Direct Memory Access) transfer streams the weights into the GPU Memory Arena.
-- Audio chunks from `libsndfile` are deposited into a Single-Producer Single-Consumer (SPSC) lock-free ring buffer, where the GPU natively pulls the frames without stalling the Python GIL or audio thread.
-- **Python FFI Handoff:** Tensors are explicitly yielded across the Python C++ boundary via `py::capsule` garbage-collected ownership wrappers, ensuring zero memory leaks and complete $O(1)$ memory invariance (256MB) without Python-side reallocation overhead.
-- Thread-Safe GIL Synchronization: The FFI layer utilizes std::mutex locking to safely serialize orchestration, preventing GIL-bypassing race conditions during concurrent asynchronous Python thread hot-swaps.
+The GPU forward runs three kernels per super-block of up to 64 chunks: the state contributed by each chunk, a sequential scan of the states across chunks, and the per-chunk outputs. Boundary states live in a workspace capped at 64 MiB. It supports `head_dim <= 1024`. Autograd for training goes through PyTorch ([ADR-0007](docs/adr/0007-engine-scope-and-streaming.md)).
 
-## 5. Hardware Dispatcher Strategy
+`include/gpu_macros.hpp` maps the CUDA and HIP runtime calls to one set of names so the kernel sources compile for either. There is no Metal backend: Apple Silicon and other CPUs run the portable CPU path.
 
-The engine employs a unified C++ abstraction layer that compiles identically for NVIDIA (`nvcc` / CUDA) and AMD (`hipcc` / ROCm). This strategy ensures true cross-platform hardware parity without performance regressions.
+## 4. Memory arena
 
-- **`__shared__` Memory Tiling**: Heavy utilization of `__shared__` memory in the custom kernels ensures $Q$, $K$, and $V$ vectors remain resident in ultra-fast L1 SRAM during matrix-vector accumulations.
-- **Zero-Copy Data Path**: Data is streamed directly from host-allocated pinned memory into the GPU's Memory Arena via DMA, bypassing the PCIe bus and eliminating traditional PCIe-bound latency penalties.
-- **Backend Compilation**:
-The engine supports two primary hardware backends:
-    1. **CUDA (NVIDIA)**: Compiled using `nvcc` with NVIDIA-specific optimizations.
-    2. **ROCm/HIP (AMD)**: Compiled using `hipcc` with AMD-specific instruction scheduling to mitigate control-flow divergence inherent in scan operations.
-- **Cross-Platform Compatibility**: A custom hardware abstraction layer (`Hardware.h`) provides architecture-specific macros (`CUDA_ARCH`, `ROCm_ARCH`) that enable identical C++ code to compile natively across both NVIDIA and AMD architectures, ensuring true cross-platform parity without performance regressions.
-- **Hardware-Aware Optimization**:
-    - **NVIDIA**: `__shared__` memory tiling and vectorization saturate memory bandwidth for peak throughput.
-    - **AMD**: Hardware-specific instruction scheduling mitigates control-flow divergence and optimizes instruction-level parallelism for AMD's wavefront execution model.
-- **Processor Abstraction Layer (PAL)**:
-A processor abstraction layer enables seamless hardware dispatch, ensuring identical C++ code compiles natively across both NVIDIA (`nvcc`) and AMD (`hipcc`) architectures while maintaining true cross-platform parity without performance regressions.
-- **BFloat16 Kernel Abstraction**: Natively integrates BFloat16 precision support alongside FP32, maximizing memory bandwidth and computational throughput on compatible accelerator architectures.
+To avoid driver allocation calls on the hot path the engine allocates one arena at start-up.
+
+1. Allocation advances a plain, non-atomic offset, rounded up to 256 bytes.
+2. The arena is not thread-safe: allocate from one thread. Requests beyond capacity throw rather than grow.
+3. `get_offset()` / `set_offset()` let a streaming loop reuse the same scratch region each chunk. Individual allocations are never freed.
+
+See [ADR-0003](docs/adr/0003-bump-pointer-arena.md). The arena holds the tensors of the chunk being processed, so peak use is about $4 \cdot B \cdot T \cdot d_{model}$ floats plus the state.
+
+## 5. Weights and audio ingest
+
+- A `.safetensors` file is memory-mapped read-only and validated (bounds, dtype whitelist, shape-to-byte-length match, no overlapping or duplicate tensors) before anything is allocated. Tensors are copied once into the arena and the mapping is released. No kernel consumes these weights; see ADR-0007.
+- Audio chunks from `libsndfile` or the network receiver go into a ring buffer with a single consumer. Network ingest runs one thread per client, so producers are serialized with a mutex; when the ring is full the oldest chunk is overwritten ([ADR-0002](docs/adr/0002-audio-ring-buffer.md)). The wire format is in [ADR-0001](docs/adr/0001-subq-wire-protocol.md) and the security posture in [ADR-0005](docs/adr/0005-ingest-security-posture.md).
+- Chunks are uploaded host to device as pageable copies; pinned memory is not used.
+
+## 6. Python boundary
+
+- Results cross the FFI boundary as NumPy arrays whose buffers are owned by a `py::capsule`.
+- The GIL is released while the C++ engine computes. The engine takes a mutex after releasing the GIL, so concurrent Python threads serialize on the engine instead of blocking the interpreter.

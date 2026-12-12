@@ -22,14 +22,29 @@ constexpr size_t AUDIO_CHUNK_CAPACITY = 16384;
 template <size_t MaxSamples = AUDIO_CHUNK_CAPACITY>
 class StaticAudioBuffer {
 public:
-    StaticAudioBuffer() noexcept : size_(0) {}
+    StaticAudioBuffer() noexcept : data_{}, size_(0) {}
 
-    StaticAudioBuffer(std::initializer_list<float> init) noexcept : size_(0) {
+    StaticAudioBuffer(std::initializer_list<float> init) noexcept : StaticAudioBuffer() {
         assign(init.begin(), init.end());
     }
 
-    StaticAudioBuffer(const std::vector<float>& vec) noexcept : size_(0) {
+    StaticAudioBuffer(const std::vector<float>& vec) noexcept : StaticAudioBuffer() {
         assign(vec.begin(), vec.end());
+    }
+
+    // Copies only the live samples. The defaulted copy would move all MaxSamples floats
+    // (64 KiB) on every ring push/pop even for a 20 ms chunk. data_ is deliberately left
+    // uninitialised here; only [0, size_) is ever observable.
+    StaticAudioBuffer(const StaticAudioBuffer& other) noexcept : size_(other.size_) {
+        std::copy(other.data_.begin(), other.data_.begin() + size_, data_.begin());
+    }
+
+    StaticAudioBuffer& operator=(const StaticAudioBuffer& other) noexcept {
+        if (this != &other) {
+            size_ = other.size_;
+            std::copy(other.data_.begin(), other.data_.begin() + size_, data_.begin());
+        }
+        return *this;
     }
 
     StaticAudioBuffer& operator=(const std::vector<float>& vec) {
@@ -102,8 +117,8 @@ public:
     }
 
 private:
-    std::array<float, MaxSamples> data_{};
-    size_t size_{0};
+    std::array<float, MaxSamples> data_;
+    size_t size_;
 };
 
 // Represents a chunk of raw PCM float audio data with fixed static capacity
@@ -141,7 +156,10 @@ public:
             // Try to advance the head pointer to overwrite the oldest unread chunk.
             // If the consumer pops concurrently, the CAS will fail, meaning space opened up anyway.
             size_t next_head = (current_head + 1) & mask_;
-            head_.compare_exchange_strong(current_head, next_head, std::memory_order_release, std::memory_order_relaxed);
+            if (head_.compare_exchange_strong(current_head, next_head, std::memory_order_release, std::memory_order_relaxed)) {
+                // Count only real evictions; a failed CAS means the consumer made room.
+                overwritten_.fetch_add(1, std::memory_order_relaxed);
+            }
         }
         
         buffer_[current_tail] = chunk;
@@ -151,15 +169,25 @@ public:
 
     // Pop the oldest audio chunk from the buffer (Consumer)
     bool pop(AudioChunk& chunk, bool block = true) {
+        // Yield briefly for the common case of a chunk arriving within microseconds,
+        // then sleep: a pure yield-spin pins a core for as long as the stream is idle.
+        constexpr unsigned kYieldSpins = 64;
+        unsigned empty_polls = 0;
         while (true) {
             size_t current_head = head_.load(std::memory_order_acquire);
 
             if (current_head == tail_.load(std::memory_order_acquire)) {
                 // Buffer empty
-                if (!block || stopped_.load(std::memory_order_relaxed)) return false;
-                std::this_thread::yield();
+                if (!block || stopped_.load(std::memory_order_acquire)) return false;
+                if (empty_polls < kYieldSpins) {
+                    ++empty_polls;
+                    std::this_thread::yield();
+                } else {
+                    std::this_thread::sleep_for(std::chrono::microseconds(200));
+                }
                 continue;
             }
+            empty_polls = 0;
 
             AudioChunk staged = buffer_[current_head];
             size_t next_head = (current_head + 1) & mask_;
@@ -183,6 +211,10 @@ public:
     }
 
     [[nodiscard]] size_t capacity() const noexcept { return max_chunks_; }
+    // Chunks discarded by drop-oldest overflow since construction.
+    [[nodiscard]] uint64_t overwritten_chunks() const noexcept {
+        return overwritten_.load(std::memory_order_relaxed);
+    }
     [[nodiscard]] bool is_stopped() const noexcept { return stopped_.load(std::memory_order_relaxed); }
     [[nodiscard]] size_t size() const noexcept {
         size_t h = head_.load(std::memory_order_relaxed);
@@ -202,4 +234,5 @@ private:
     alignas(64) std::atomic<size_t> head_;
     alignas(64) std::atomic<size_t> tail_;
     alignas(64) std::atomic<bool> stopped_;
+    std::atomic<uint64_t> overwritten_{0};
 };

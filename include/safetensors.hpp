@@ -24,6 +24,9 @@ struct SafetensorMetadata {
 
 class SafetensorLoader {
 public:
+    // Matches the cap used by the reference safetensors implementation.
+    static constexpr size_t kMaxHeaderBytes = 100u * 1024u * 1024u;
+
     explicit SafetensorLoader(MemoryArena& arena);
 
     // Loads a .safetensors file from disk and parses the JSON header.

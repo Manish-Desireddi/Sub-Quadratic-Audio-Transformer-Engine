@@ -16,9 +16,15 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 # Optimization Flags
 if(MSVC)
-    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/fp:fast> $<$<COMPILE_LANGUAGE:CXX>:/bigobj> $<$<COMPILE_LANGUAGE:CXX>:/EHsc> $<$<COMPILE_LANGUAGE:CXX>:/MP>)
+    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/bigobj> $<$<COMPILE_LANGUAGE:CXX>:/EHsc> $<$<COMPILE_LANGUAGE:CXX>:/MP>)
+endif()
+
+# Fast-math is confined to the numeric kernels. Everywhere else (parsers, validation, tests,
+# bindings) NaN/inf checks must keep IEEE semantics.
+if(MSVC)
+    set(SUBQ_KERNEL_FAST_MATH $<$<COMPILE_LANGUAGE:CXX>:/fp:fast>)
 else()
-    add_compile_options(-ffast-math)
+    set(SUBQ_KERNEL_FAST_MATH $<$<COMPILE_LANGUAGE:CXX>:-ffast-math>)
 endif()
 
 # Build Options
@@ -27,6 +33,33 @@ option(FORCE_CPU "Force CPU fallback, disabling GPU support" OFF)
 option(BUILD_TESTS "Build C++ unit tests" ON)
 option(BUILD_CLI "Build standalone C++ CLI tool" ON)
 option(SUBQ_ENABLE_WEBSOCKET_INGEST "Enable optional WebSocket live network streaming ingestion" ON)
+set(SUBQ_CUDA_ARCHITECTURES "native" CACHE STRING "CUDA architectures to build for, e.g. 75;86. 'native' needs a GPU at configure time")
+option(SUBQ_ENABLE_TLS "Build IXWebSocket with TLS (wss:// listeners); needs OpenSSL or mbedTLS" OFF)
+option(SUBQ_ENABLE_SANITIZERS "Build with AddressSanitizer (plus UBSan on GCC/Clang)" OFF)
+option(SUBQ_BUILD_FUZZERS "Build libFuzzer targets for the untrusted-input parsers" OFF)
+
+# Set before any target or FetchContent dependency so everything is instrumented.
+if(SUBQ_ENABLE_SANITIZERS)
+    if(MSVC)
+        # MSVC ships ASan only; UBSan needs GCC/Clang. ASan is incompatible with incremental linking.
+        add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/fsanitize=address> $<$<COMPILE_LANGUAGE:CXX>:/Zi>)
+        add_link_options(/INCREMENTAL:NO /DEBUG)
+    else()
+        add_compile_options(-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer)
+        add_link_options(-fsanitize=address,undefined)
+    endif()
+endif()
+
+if(SUBQ_BUILD_FUZZERS)
+    if(MSVC)
+        add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/fsanitize=fuzzer>)
+    elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        # Coverage instrumentation everywhere; the fuzz drivers add the runtime at link time.
+        add_compile_options(-fsanitize=fuzzer-no-link)
+    else()
+        message(FATAL_ERROR "SUBQ_BUILD_FUZZERS requires Clang or MSVC (libFuzzer).")
+    endif()
+endif()
 
 include(CheckLanguage)
 
@@ -53,7 +86,7 @@ else()
             enable_language(CUDA)
             set(CMAKE_CUDA_STANDARD 20)
             set(CMAKE_CUDA_STANDARD_REQUIRED ON)
-            set(CMAKE_CUDA_ARCHITECTURES "native")
+            set(CMAKE_CUDA_ARCHITECTURES "${SUBQ_CUDA_ARCHITECTURES}")
             set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -ftz=true")
             add_compile_definitions(USE_CUDA)
             set(GPU_BACKEND "CUDA")
@@ -75,13 +108,15 @@ else()
 endif()
 
 include(FetchContent)
+# Dependencies are pinned to full commit hashes (tag in the trailing comment) so a moved
+# tag cannot change the build; the nlohmann tarball is verified by SHA-256. See ADR-0004.
 
 # 1. Fetch pybind11
 set(PYBIND11_FINDPYTHON ON CACHE BOOL "Use modern FindPython instead of legacy" FORCE)
 FetchContent_Declare(
   pybind11
   GIT_REPOSITORY https://github.com/pybind/pybind11.git
-  GIT_TAG        v2.12.0
+  GIT_TAG        3e9dfa2866941655c56877882565e7577de6fc7b # v2.12.0
 )
 FetchContent_MakeAvailable(pybind11)
 
@@ -89,6 +124,7 @@ FetchContent_MakeAvailable(pybind11)
 FetchContent_Declare(
     json
     URL https://github.com/nlohmann/json/releases/download/v3.11.3/json.tar.xz
+    URL_HASH SHA256=d6c65aca6b1ed68e7a182f4757257b107ae403032760ed6ef121c9d55e81757d
 )
 FetchContent_MakeAvailable(json)
 
@@ -96,7 +132,7 @@ FetchContent_MakeAvailable(json)
 FetchContent_Declare(
   libsndfile
   GIT_REPOSITORY https://github.com/libsndfile/libsndfile.git
-  GIT_TAG        1.2.2
+  GIT_TAG        72f6af15e8f85157bd622ed45b979025828b7001 # 1.2.2
 )
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "Build static libsndfile" FORCE)
 set(BUILD_PROGRAMS OFF CACHE BOOL "Don't build libsndfile programs" FORCE)
@@ -109,20 +145,21 @@ FetchContent_MakeAvailable(libsndfile)
 FetchContent_Declare(
     cli11
     GIT_REPOSITORY https://github.com/CLIUtils/CLI11.git
-    GIT_TAG        v2.4.2
+    GIT_TAG        6c7b07a878ad834957b98d0f9ce1dbe0cb204fc9 # v2.4.2
 )
 FetchContent_MakeAvailable(cli11)
 
 # 5. Fetch IXWebSocket (Live Network Data Ingestion - Optional Component)
 if(SUBQ_ENABLE_WEBSOCKET_INGEST)
-    set(USE_TLS OFF CACHE BOOL "Enable TLS/SSL support in IXWebSocket" FORCE)
+    set(USE_TLS ${SUBQ_ENABLE_TLS} CACHE BOOL "Enable TLS/SSL support in IXWebSocket" FORCE)
     set(USE_ZLIB OFF CACHE BOOL "Disable ZLIB in IXWebSocket for low latency raw PCM streaming" FORCE)
     set(USE_WS OFF CACHE BOOL "Do not build IXWebSocket CLI tool" FORCE)
 
     FetchContent_Declare(
       ixwebsocket
       GIT_REPOSITORY https://github.com/machinezone/IXWebSocket.git
-      GIT_TAG        v12.0.1
+      GIT_TAG        64fae7676bd8fe31f7cb4bcde7a6841892dad65e # v12.0.1
+      PATCH_COMMAND  ${CMAKE_COMMAND} -DIX_SOURCE_DIR=<SOURCE_DIR> -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/patch_ixwebsocket.cmake
     )
     FetchContent_MakeAvailable(ixwebsocket)
     add_compile_definitions(SUBQ_ENABLE_WEBSOCKET_INGEST=1)
@@ -155,6 +192,9 @@ elseif(GPU_BACKEND STREQUAL "CUDA")
     set_source_files_properties(src/arena.cpp src/kernels/feature_map.cpp src/kernels/attention_forward.cpp src/kernels/attention_backward.cpp PROPERTIES LANGUAGE CUDA)
 endif()
 
+set_source_files_properties(src/kernels/feature_map.cpp src/kernels/attention_forward.cpp src/kernels/attention_backward.cpp
+    PROPERTIES COMPILE_OPTIONS "${SUBQ_KERNEL_FAST_MATH}")
+
 add_library(subq_core STATIC ${SRC_FILES})
 target_link_libraries(subq_core PUBLIC 
     sndfile 
@@ -164,6 +204,26 @@ target_link_libraries(subq_core PUBLIC
 
 if(WIN32)
     target_link_libraries(subq_core PUBLIC ws2_32 crypt32)
+endif()
+
+# libFuzzer targets (not part of ctest; run by CI with a time budget)
+if(SUBQ_BUILD_FUZZERS)
+    set(SUBQ_FUZZ_TARGETS fuzz_safetensors)
+    add_executable(fuzz_safetensors tests/fuzz/fuzz_safetensors.cpp)
+    target_link_libraries(fuzz_safetensors PRIVATE subq_core)
+    if(SUBQ_ENABLE_WEBSOCKET_INGEST)
+        add_executable(fuzz_packet tests/fuzz/fuzz_packet.cpp)
+        target_link_libraries(fuzz_packet PRIVATE subq_core)
+        list(APPEND SUBQ_FUZZ_TARGETS fuzz_packet)
+        add_executable(fuzz_listen_url tests/fuzz/fuzz_listen_url.cpp)
+        target_link_libraries(fuzz_listen_url PRIVATE subq_core)
+        list(APPEND SUBQ_FUZZ_TARGETS fuzz_listen_url)
+    endif()
+    if(NOT MSVC)
+        foreach(fuzz_target IN LISTS SUBQ_FUZZ_TARGETS)
+            target_link_options(${fuzz_target} PRIVATE -fsanitize=fuzzer)
+        endforeach()
+    endif()
 endif()
 
 # Standalone Native C++ CLI Binary
@@ -180,12 +240,17 @@ endif()
 
 # Python Extension Module (_C)
 pybind11_add_module(_C python/bindings.cpp)
+if(SUBQ_BUILD_FUZZERS AND MSVC)
+    # A DLL has no main(), so MSVC links libFuzzer's driver into it and fails on the missing
+    # LLVMFuzzerTestOneInput. Build it explicitly (without fuzzing) if needed.
+    set_target_properties(_C PROPERTIES EXCLUDE_FROM_ALL ON)
+endif()
 target_link_libraries(_C PRIVATE subq_core)
 
 if(MSVC)
-    target_compile_options(_C PRIVATE /bigobj /fp:fast /EHsc /MP)
+    target_compile_options(_C PRIVATE /bigobj /EHsc /MP)
 else()
-    target_compile_options(_C PRIVATE -ffast-math -fPIC)
+    target_compile_options(_C PRIVATE -fPIC)
 endif()
 
 # Fallback output directory for direct CMake build when NOT building via scikit-build
@@ -207,7 +272,7 @@ if(BUILD_TESTS)
     FetchContent_Declare(
       Catch2
       GIT_REPOSITORY https://github.com/catchorg/Catch2.git
-      GIT_TAG        v3.5.3
+      GIT_TAG        8ac8190e494a381072c89f5e161b92a08d98b37b # v3.5.3
     )
     FetchContent_MakeAvailable(Catch2)
 

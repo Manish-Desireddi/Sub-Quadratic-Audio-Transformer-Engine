@@ -132,6 +132,27 @@ class SubQBypassAttention(nn.Module):
         past_state = past_key_value if isinstance(past_key_value, torch.Tensor) else None
         position_embeddings = kwargs.pop("position_embeddings", None)
 
+        # A Hugging Face Cache cannot carry SubQ state, and its sequence length stays at zero
+        # because this block never updates it. The first call on a cache is an ordinary full
+        # pass; a later call on the same object is a decode step that would restart from zero
+        # state, so each block marks the cache and refuses its second use instead of returning wrong values.
+        cache_obj = past_key_value if past_key_value is not None else kwargs.get("past_key_values")
+        if use_cache and cache_obj is not None and not isinstance(cache_obj, torch.Tensor):
+            seen_by = getattr(cache_obj, "_subq_seen_by", None)
+            if seen_by is not None and id(self) in seen_by:
+                raise NotImplementedError(
+                    "Cached decoding through a Hugging Face Cache is not supported on a surgered model: "
+                    "the SubQ state would restart at every step. Call generate with use_cache=False, or "
+                    "use subq_audio.model.SubQAudioForCausalLM, which carries the state explicitly."
+                )
+            try:
+                if seen_by is None:
+                    seen_by = set()
+                    setattr(cache_obj, "_subq_seen_by", seen_by)
+                seen_by.add(id(self))
+            except AttributeError:
+                pass
+
         output, next_state = self.core(
             hidden_states=hidden_states,
             past_state=past_state,
@@ -245,8 +266,12 @@ def bypass_transformer_with_subq(
                     head_dim = hidden_size // num_heads
 
                 # Infer GQA / MQA key-value heads
-                num_key_value_heads = getattr(child_module, "num_key_value_heads", None) or \
-                                      getattr(child_module, "num_key_value_groups", None)
+                # `num_key_value_groups` (Llama, Mistral) is the query-per-KV ratio, not a head count.
+                num_key_value_heads = getattr(child_module, "num_key_value_heads", None)
+                if num_key_value_heads is None:
+                    groups = getattr(child_module, "num_key_value_groups", None)
+                    if groups:
+                        num_key_value_heads = num_heads // groups
                 if num_key_value_heads is None and hasattr(model, "config"):
                     num_key_value_heads = getattr(model.config, "num_key_value_heads", None)
                 if num_key_value_heads is None:
@@ -365,8 +390,9 @@ class LayerWiseDistillationTrainer:
         self.use_amp = use_amp
         self.max_grad_norm = max_grad_norm
 
-        self._teacher_outputs: List[torch.Tensor] = []
-        self._student_outputs: List[torch.Tensor] = []
+        # Keyed by module name so a block that did not run on one side cannot shift the pairing.
+        self._teacher_outputs: Dict[str, torch.Tensor] = {}
+        self._student_outputs: Dict[str, torch.Tensor] = {}
         self._hook_handles: List[Any] = []
         self._register_persistent_hooks()
 
@@ -390,19 +416,18 @@ class LayerWiseDistillationTrainer:
         self._teacher_outputs.clear()
         self._student_outputs.clear()
 
-        def make_hook(target_list: List[torch.Tensor]):
+        def make_hook(target: Dict[str, torch.Tensor], name: str):
             def hook(module: nn.Module, input: Any, output: Any):
-                out_tensor = output[0] if isinstance(output, tuple) else output
-                target_list.append(out_tensor)
+                target[name] = output[0] if isinstance(output, tuple) else output
             return hook
 
         student_subq = self._get_subq_modules()
         for name, student_mod in student_subq:
-            self._hook_handles.append(student_mod.register_forward_hook(make_hook(self._student_outputs)))
+            self._hook_handles.append(student_mod.register_forward_hook(make_hook(self._student_outputs, name)))
             if hasattr(self.teacher_model, "get_submodule"):
                 try:
                     teacher_mod = self.teacher_model.get_submodule(name)
-                    self._hook_handles.append(teacher_mod.register_forward_hook(make_hook(self._teacher_outputs)))
+                    self._hook_handles.append(teacher_mod.register_forward_hook(make_hook(self._teacher_outputs, name)))
                 except (AttributeError, KeyError):
                     pass
 
@@ -474,11 +499,12 @@ class LayerWiseDistillationTrainer:
 
             total_mse = torch.tensor(0.0, device=first_param.device)
             total_cos = torch.tensor(0.0, device=first_param.device)
-            num_layers = min(len(self._teacher_outputs), len(self._student_outputs))
+            aligned = [n for n in self._student_outputs if n in self._teacher_outputs]
+            num_layers = len(aligned)
 
-            for l in range(num_layers):
-                t_out = self._teacher_outputs[l]
-                s_out = self._student_outputs[l]
+            for layer_name in aligned:
+                t_out = self._teacher_outputs[layer_name]
+                s_out = self._student_outputs[layer_name]
 
                 mse = F.mse_loss(s_out, t_out)
                 cos_sim = F.cosine_similarity(s_out, t_out, dim=-1).mean()
@@ -541,6 +567,10 @@ class LayerWiseDistillationTrainer:
                 else:
                     t_out = self.teacher_model(batch_inputs)
 
+        # The hooks stay registered; drop what they captured so stage 2 does not pin activations.
+        self._teacher_outputs.clear()
+        self._student_outputs.clear()
+
         t_logits = t_out.logits if hasattr(t_out, "logits") else (t_out[0] if isinstance(t_out, tuple) else t_out)
 
         with torch.amp.autocast(device_type=device_type, enabled=amp_enabled):
@@ -550,11 +580,17 @@ class LayerWiseDistillationTrainer:
                 s_out = self.student_model(batch_inputs)
 
             s_logits = s_out.logits if hasattr(s_out, "logits") else (s_out[0] if isinstance(s_out, tuple) else s_out)
+            self._student_outputs.clear()
 
             T = self.temperature
             p_teacher = F.softmax(t_logits / T, dim=-1)
             log_p_student = F.log_softmax(s_logits / T, dim=-1)
-            kd_loss = F.kl_div(log_p_student, p_teacher, reduction="batchmean") * (T * T)
+            # Flatten to [tokens, V]: batchmean divides by the first dim only, which for
+            # [B, T, V] would scale the loss with T and not match the per-token CE below.
+            vocab = s_logits.size(-1)
+            kd_loss = F.kl_div(
+                log_p_student.reshape(-1, vocab), p_teacher.reshape(-1, vocab), reduction="batchmean"
+            ) * (T * T)
 
             if labels is not None:
                 ce_loss = F.cross_entropy(s_logits.view(-1, s_logits.size(-1)), labels.view(-1))

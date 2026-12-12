@@ -30,7 +30,7 @@ from .surgery import (
 # Compatibility alias for legacy scripts importing subq_engine
 sys.modules.setdefault("subq_engine", _C)
 
-__version__ = "0.1.0"
+__version__ = "1.0.1"
 
 # Compatibility layer
 Engine = AudioTransformerEngine

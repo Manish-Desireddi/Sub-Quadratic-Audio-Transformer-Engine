@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cmath>
 #include <csignal>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <memory>
@@ -38,6 +39,20 @@ std::vector<float> load_wav(const std::string &filepath);
 
 namespace {
 std::atomic<bool> g_shutdown_requested{false};
+std::atomic<bool> g_worker_failed{false};
+
+// An exception escaping a std::thread calls std::terminate with no message. Workers report the
+// error, flag the failure for main's exit code and stop the ring so the other side unblocks.
+template <typename Fn>
+void run_guarded(const char *role, AudioStreamBuffer &ring, Fn &&fn) {
+  try {
+    fn();
+  } catch (const std::exception &e) {
+    std::cerr << "[" << role << " Error] " << e.what() << std::endl;
+    g_worker_failed.store(true, std::memory_order_relaxed);
+    ring.stop();
+  }
+}
 
 void signal_handler(int signal) {
   if (signal == SIGINT || signal == SIGTERM) {
@@ -230,7 +245,8 @@ void synthetic_producer(AudioStreamBuffer &buffer, size_t chunk_size,
 
 void engine_consumer(AudioStreamBuffer &buffer,
                      subq::TelemetryCollector &collector, size_t batch_size,
-                     size_t seq_len, size_t d_model, float decay_factor,
+                     size_t seq_len, size_t d_model, size_t num_heads,
+                     float decay_factor,
                      const std::string &precision_str, size_t vram_mb,
                      const std::string &weights_path, bool verbose,
                      bool debug) {
@@ -247,18 +263,24 @@ void engine_consumer(AudioStreamBuffer &buffer,
     if (!loader.load(weights_path)) {
       std::cerr << "[Consumer Warning] Failed to parse weights file: "
                 << weights_path << "\n";
+    } else {
+      // The kernels have no projection, MLP or norm layers to feed (ADR-0007): the file is
+      // integrity-checked and parsed, then ignored. Say so rather than imply a model is running.
+      std::cerr << "[Consumer Notice] --weights validated but not used: the C++ engine runs the "
+                   "attention kernels on audio-derived Q/K/V. For a trained model use the "
+                   "Python package (subq_audio.model.SubQAudioModel.stream).\n";
     }
   }
 
   size_t tensor_elements = batch_size * seq_len * d_model;
   size_t tensor_bytes = tensor_elements * sizeof(float);
-  size_t state_bytes = batch_size * d_model * d_model * sizeof(float);
+  // One head_dim x head_dim state per (batch, head): d_model^2 / num_heads floats per stream.
+  size_t state_bytes = batch_size * d_model * (d_model / num_heads) * sizeof(float);
 
-  PrecisionMode precision = PrecisionMode::FP32;
-  if (precision_str == "fp16")
-    precision = PrecisionMode::FP16;
-  else if (precision_str == "bf16")
-    precision = PrecisionMode::BF16;
+  // The buffers above are float32 and the kernels compute in float32; main() rejects
+  // other --precision values, so the descriptors are always labelled FP32.
+  (void)precision_str;
+  const PrecisionMode precision = PrecisionMode::FP32;
 
   // Pre-allocate persistent engine buffers
   float *d_Q = reinterpret_cast<float *>(arena.allocate(tensor_bytes));
@@ -266,12 +288,16 @@ void engine_consumer(AudioStreamBuffer &buffer,
   float *d_V = reinterpret_cast<float *>(arena.allocate(tensor_bytes));
   float *d_O = reinterpret_cast<float *>(arena.allocate(tensor_bytes));
   float *d_S = reinterpret_cast<float *>(arena.allocate(state_bytes));
+  // The arena hands out raw device memory; the recurrence reads S before the first write.
+  CHECK_GPU_ERROR(gpuMemset(d_S, 0, state_bytes));
 
   AttentionContext ctx;
   ctx.Q = {{batch_size, seq_len, d_model}, {}, precision, d_Q, true};
   ctx.K = {{batch_size, seq_len, d_model}, {}, precision, d_K, true};
   ctx.V = {{batch_size, seq_len, d_model}, {}, precision, d_V, true};
-  ctx.S = {{batch_size, d_model, d_model}, {}, PrecisionMode::FP32, d_S, true};
+  ctx.S = {{batch_size * num_heads, d_model / num_heads, d_model / num_heads},
+           {}, PrecisionMode::FP32, d_S, true};
+  ctx.num_heads = num_heads;
   ctx.O = {{batch_size, seq_len, d_model}, {}, precision, d_O, true};
   ctx.decay_factor = decay_factor;
 
@@ -359,6 +385,11 @@ int main(int argc, char **argv) {
   std::string input_file = "";
   bool use_stdin = false;
   std::string ws_url = "";
+  std::string ws_tls_cert = "";
+  std::string ws_tls_key = "";
+  size_t ws_max_connections = subq::NetworkStreamConfig{}.max_connections;
+  size_t ws_idle_timeout_ms = subq::NetworkStreamConfig{}.idle_timeout_ms;
+  bool ws_raw_pcm = false;
 
   uint32_t sample_rate = 16000;
   uint16_t channels = 1;
@@ -366,6 +397,7 @@ int main(int argc, char **argv) {
 
   std::string weights_path = "";
   size_t d_model = 256;
+  size_t num_heads = 1;
   size_t seq_len = 1024;
   size_t batch_size = 1;
   float decay_factor = 0.99f;
@@ -391,7 +423,26 @@ int main(int argc, char **argv) {
                         "Read raw PCM audio stream from standard input");
   input_group->add_option(
       "--ws-url", ws_url,
-      "WebSocket stream endpoint (e.g. ws://localhost:8080/audio)");
+      "Address to listen on for WebSocket audio (e.g. ws://127.0.0.1:8080/audio, "
+      "wss:// enables TLS). Set SUBQ_WS_TOKEN to require a bearer token.");
+  input_group
+      ->add_option("--ws-tls-cert", ws_tls_cert,
+                   "TLS certificate (PEM) for wss:// listeners")
+      ->check(CLI::ExistingFile);
+  input_group
+      ->add_option("--ws-tls-key", ws_tls_key,
+                   "TLS private key (PEM) for wss:// listeners")
+      ->check(CLI::ExistingFile);
+  input_group
+      ->add_option("--ws-max-connections", ws_max_connections,
+                   "Maximum concurrent WebSocket clients")
+      ->check(CLI::PositiveNumber);
+  input_group->add_option("--ws-idle-timeout-ms", ws_idle_timeout_ms,
+                          "Disconnect WebSocket clients that send no data for "
+                          "this long (0 disables)");
+  input_group->add_flag("--ws-raw-pcm", ws_raw_pcm,
+                        "Accept unheadered raw PCM frames (no rate, format or "
+                        "sequence validation)");
 
   auto *audio_group = app.add_option_group("Audio Format Options");
   audio_group->add_option("-r,--sample-rate", sample_rate, "Sample rate in Hz")
@@ -414,6 +465,11 @@ int main(int argc, char **argv) {
   model_group
       ->add_option("-d,--d-model", d_model, "Model hidden dimension (d_model)")
       ->default_val(256);
+  model_group
+      ->add_option("--num-heads", num_heads,
+                   "Attention heads; d_model must be a multiple of it")
+      ->default_val(1)
+      ->check(CLI::PositiveNumber);
   model_group
       ->add_option("-s,--seq-len", seq_len, "Chunk sequence length (seq_len)")
       ->default_val(1024);
@@ -457,6 +513,30 @@ int main(int argc, char **argv) {
 
   CLI11_PARSE(app, argc, argv);
 
+  if (d_model % num_heads != 0) {
+    std::cerr << "Error: --d-model (" << d_model << ") must be a multiple of --num-heads ("
+              << num_heads << ")" << std::endl;
+    return 1;
+  }
+
+  // Ring-buffer slots are fixed-size. A longer chunk used to throw in a producer thread, which
+  // std::terminate'd the process with no message. Longer contexts are streamed as several chunks
+  // with the recurrence state carried across them.
+  if (seq_len > AUDIO_CHUNK_CAPACITY) {
+    std::cerr << "Error: --seq-len (" << seq_len << ") exceeds the per-chunk limit of "
+              << AUDIO_CHUNK_CAPACITY << " samples; the state carries across chunks, so stream "
+              << "longer audio as multiple chunks." << std::endl;
+    return 1;
+  }
+
+  // fp16/bf16 used to be accepted but only relabelled float32 buffers, so such runs measured
+  // float32 under the wrong name. Refuse until real reduced-precision kernels exist.
+  if (precision_str != "fp32") {
+    std::cerr << "[Error] --precision " << precision_str
+              << " is not supported: kernels compute in float32." << std::endl;
+    return 1;
+  }
+
   if (show_version) {
     std::cout << "SubQ Audio Transformer Engine v1.0.1 (" << get_backend_name()
               << " Backend)\n";
@@ -478,14 +558,48 @@ int main(int argc, char **argv) {
 
 #ifdef SUBQ_ENABLE_WEBSOCKET_INGEST
   if (!ws_url.empty()) {
-    std::cout << "[Network Ingestion] Connecting to WebSocket: " << ws_url
-              << "\n";
     net_receiver = subq::create_websocket_receiver();
     subq::NetworkStreamConfig net_config;
-    net_config.host = ws_url;
+    std::string url_error;
+    if (!subq::apply_listen_url(ws_url, net_config, url_error)) {
+      std::cerr << "[Network Ingestion Error] Invalid --ws-url: " << url_error
+                << "\n";
+      return 1;
+    }
+    // A cert given with ws:// would otherwise be ignored and serve plaintext.
+    if (!net_config.enable_ssl && (!ws_tls_cert.empty() || !ws_tls_key.empty())) {
+      std::cerr << "[Network Ingestion Error] --ws-tls-cert/--ws-tls-key require "
+                   "a wss:// --ws-url.\n";
+      return 1;
+    }
+    net_config.ssl_cert_path = ws_tls_cert;
+    net_config.ssl_key_path = ws_tls_key;
+    net_config.max_connections = ws_max_connections;
+    net_config.idle_timeout_ms = ws_idle_timeout_ms;
+    net_config.debug = debug;
+    net_config.raw_pcm_fallback = ws_raw_pcm;
+    // The token comes from the environment so it stays out of the process list.
+    if (const char *token = std::getenv("SUBQ_WS_TOKEN")) {
+      net_config.auth_token = token;
+    }
     net_config.sample_rate = sample_rate;
     net_config.channels = channels;
     net_config.chunk_size = seq_len;
+    const bool loopback = net_config.host == "127.0.0.1" ||
+                          net_config.host == "localhost";
+    if (!loopback && net_config.auth_token.empty()) {
+      std::cerr << "[Network Ingestion Warning] Listening on non-loopback "
+                << net_config.host
+                << " without SUBQ_WS_TOKEN: any peer can inject audio.\n";
+    }
+    if (!loopback && !net_config.auth_token.empty() && !net_config.enable_ssl) {
+      std::cerr << "[Network Ingestion Warning] SUBQ_WS_TOKEN is sent in clear "
+                   "text over ws://; use wss:// on non-loopback listeners.\n";
+    }
+    std::cout << "[Network Ingestion] Listening for WebSocket audio on "
+              << (net_config.enable_ssl ? "wss://" : "ws://") << net_config.host
+              << ":" << net_config.port << " (expects " << sample_rate
+              << " Hz frames)\n";
     if (!net_receiver->start(net_config, ring_buffer)) {
       std::cerr
           << "[Network Ingestion Error] Failed to start WebSocket receiver.\n";
@@ -499,30 +613,62 @@ int main(int argc, char **argv) {
   } else
 #endif
   if (!input_file.empty()) {
-    producer = std::thread(wav_producer, std::ref(ring_buffer), input_file,
-                           seq_len, sample_rate, benchmark_mode, verbose);
+    producer = std::thread([&, benchmark_mode] {
+      run_guarded("Producer", ring_buffer, [&] {
+        wav_producer(ring_buffer, input_file, seq_len, sample_rate, benchmark_mode, verbose);
+      });
+    });
   } else if (use_stdin) {
-    producer = std::thread(stdin_producer, std::ref(ring_buffer), seq_len,
-                           pcm_format, sample_rate, benchmark_mode, verbose);
+    producer = std::thread([&, benchmark_mode] {
+      run_guarded("Producer", ring_buffer, [&] {
+        stdin_producer(ring_buffer, seq_len, pcm_format, sample_rate, benchmark_mode, verbose);
+      });
+    });
   } else {
     // Synthetic benchmark stream
     size_t total_chunks = benchmark_iters + warmup_iters;
     benchmark_mode = true;
-    producer = std::thread(synthetic_producer, std::ref(ring_buffer), seq_len,
-                           total_chunks, sample_rate, benchmark_mode, verbose);
+    producer = std::thread([&, total_chunks] {
+      run_guarded("Producer", ring_buffer, [&] {
+        synthetic_producer(ring_buffer, seq_len, total_chunks, sample_rate, true, verbose);
+      });
+    });
   }
 
   // Run Engine Consumer Thread
-  std::thread consumer(engine_consumer, std::ref(ring_buffer),
-                       std::ref(collector), batch_size, seq_len, d_model,
-                       decay_factor, precision_str, vram_mb, weights_path,
-                       verbose, debug);
+  std::thread consumer([&] {
+    run_guarded("Consumer", ring_buffer, [&] {
+      engine_consumer(ring_buffer, collector, batch_size, seq_len, d_model, num_heads,
+                      decay_factor, precision_str, vram_mb, weights_path, verbose, debug);
+    });
+  });
 
   if (producer.joinable()) {
     producer.join();
   }
 
+  // Network mode has no producer thread to join, so without this wait the receiver
+  // would be stopped immediately after it starts. Serve until SIGINT/SIGTERM.
   if (net_receiver && net_receiver->is_active()) {
+    while (!g_shutdown_requested.load(std::memory_order_relaxed) &&
+           !g_worker_failed.load(std::memory_order_relaxed)) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+  }
+
+  if (net_receiver && net_receiver->is_active()) {
+    if (verbose) {
+      // Read before stop(): the ring-overwrite counter is only available while attached.
+      const auto st = net_receiver->get_stats();
+      std::cout << "[Network Ingestion] packets=" << st.packets_received
+                << " bytes=" << st.bytes_received << " dropped=" << st.dropped_packets
+                << " out_of_order=" << st.out_of_order_packets
+                << " malformed=" << st.malformed_packets
+                << " ring_overwrites=" << st.ring_overwrites
+                << " clients_total=" << st.client_connections
+                << " unauthorized=" << st.unauthorized_connections
+                << " idle_closed=" << st.idle_disconnects << std::endl;
+    }
     net_receiver->stop();
     ring_buffer.stop();
   }
@@ -531,10 +677,14 @@ int main(int argc, char **argv) {
     consumer.join();
   }
 
+  if (g_worker_failed.load(std::memory_order_relaxed)) {
+    return 1;
+  }
+
   // Compute and Output Telemetry Metrics
   size_t peak_arena_bytes =
       (batch_size * seq_len * d_model * 4 * sizeof(float)) +
-      (batch_size * d_model * d_model * sizeof(float));
+      (batch_size * d_model * (d_model / num_heads) * sizeof(float));
   size_t total_arena_capacity = vram_mb * 1024 * 1024;
   subq::TelemetryMetrics metrics = collector.compute_metrics(
       get_backend_name(), precision_str, batch_size, seq_len, d_model,
