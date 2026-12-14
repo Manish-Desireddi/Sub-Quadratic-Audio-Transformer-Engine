@@ -49,6 +49,15 @@ cmake --build build-san && ctest --test-dir build-san --output-on-failure
 
 Scripts under `python/` (`benchmark.py`, `inference.py`), `benchmarks/` and `notebooks/` are examples and are not run by CI.
 
+## Pull requests
+
+`master` is protected: nobody pushes to it directly except by merging a reviewed pull request.
+
+1. Branch from `master` and keep the change to one topic.
+2. Open a pull request and fill in the template. A behaviour change links a test that failed before it; a performance or quality claim gives the command, hardware and raw numbers.
+3. CI must be green. The maintainer reviews and merges; contributors do not merge their own pull requests.
+4. Research results (experiments, ablations, benchmarks) go in `benchmarks/results/` with the script that produced them, and are described in `docs/research/README.md` against the claim they support or falsify.
+
 ## Change rules
 
 - A behaviour change comes with a test that failed before it.

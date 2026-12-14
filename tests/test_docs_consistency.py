@@ -152,3 +152,21 @@ def test_sdist_never_ships_compiled_binaries():
     pyproject = _read("pyproject.toml")
     assert '"**/*.pyd"' in pyproject and '"**/*.so"' in pyproject
     assert "sdist.include" not in pyproject, "sdist.include overrides .gitignore and shipped the .pyd"
+
+
+def test_pull_request_template_and_codeowners_exist():
+    template = _read(".github/PULL_REQUEST_TEMPLATE.md")
+    assert "Evidence" in template and "CI is green" in template
+    assert _read(".github/CODEOWNERS").strip().splitlines()[-1].startswith("* @")
+
+
+def test_contributing_documents_the_pull_request_policy():
+    text = _read("CONTRIBUTING.md")
+    assert "protected" in text and "pull request" in text.lower()
+
+
+def test_research_claims_are_marked_proven_measured_or_open():
+    text = _read("docs/research/README.md")
+    for claim in ("H1", "H2", "H3", "H4", "H5", "H6"):
+        row = next(ln for ln in text.splitlines() if ln.startswith(f"| {claim} "))
+        assert any(tag in row for tag in ("proven by test", "measured", "**open**")), row
