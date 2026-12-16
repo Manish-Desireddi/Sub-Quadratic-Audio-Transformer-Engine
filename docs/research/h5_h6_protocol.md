@@ -34,3 +34,35 @@ the gap counts.
 Both outcomes are published. A FAIL is a result: it says where the fixed-size state or the short
 distillation budget is not enough, and it is recorded in `docs/research/README.md` and the
 release notes. No synthetic audio, no mocked numbers.
+
+## Amendments (recorded before the run they describe)
+
+Pass criteria for H5 and H6, data splits, metric and the teacher/student pair are unchanged.
+
+### Attempt 1 (3 GPU-hours): invalid
+A training-loop bug (`student.train()` enabled Wav2Vec2 layerdrop, so layer-wise targets were
+misaligned) left the student emitting only blanks: H5 WER 99.9 %. Its H6 "pass" is vacuous and is not
+claimed. Results: `benchmarks/results/h5_h6_20261215.json`.
+
+### Attempt 2 (3 GPU-hours): H5 FAIL, H6 PASS
+Fixes: student in `eval()`; stage 1 teacher-forced per layer with variance-normalised MSE; the
+recurrent scan runs in fp32 under autocast (fp16 overflowed on utterance-length inputs).
+H5: student 9.08 % vs teacher 3.38 %, gap 5.70 > 2.0 (FAIL). H6: gap growth -0.34 <= 1.0 (PASS).
+Stage-2 loss was still falling at the end of the budget.
+Results: `benchmarks/results/h5_h6_attempt2_20261215.json`.
+
+### Attempt 3 (decided 2026-12-15, before it runs)
+Continuation of the attempt-2 checkpoint on the same training data (dev-clean only), stage 2 only,
+300 more minutes, learning rate 5e-5 decayed to zero by cosine schedule over the stage.
+Cumulative distillation budget is therefore about 8 GPU-hours, up from the 3 pre-registered, and
+the result is reported as such. The final checkpoint is evaluated once on full test-clean; no
+further attempts are made with the same recipe and budget. Pass criteria are the ones above.
+
+#### Attempt 3 result: H5 FAIL, H6 PASS
+Final checkpoint, evaluated once on full test-clean (2620 utterances), same teacher, same script.
+H5: student 8.23 % vs teacher 3.38 %, gap 4.85 > 2.0 (FAIL).
+H6 gaps: 2.45 (10 s), 2.70 (30 s), 2.92 (60 s), 1.90 (120 s); growth -0.55 <= 1.0 (PASS).
+Stage-2 training loss fell from about 0.13 to about 0.04 while WER improved by 0.85 points, so the
+extra budget did not carry over to unseen speakers; overfitting to dev-clean is the leading
+explanation and is untested. Per the amendment above, no further run with this recipe and budget.
+Results: `benchmarks/results/h5_h6_attempt3_20261215.json`. Hardware: RTX 4050 Laptop GPU, torch 2.11.0+cu128.

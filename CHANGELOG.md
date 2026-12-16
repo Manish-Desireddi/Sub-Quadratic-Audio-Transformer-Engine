@@ -16,6 +16,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `tests/test_docs_consistency.py`, guarding README, CONTRIBUTING, CI and packaging claims.
 - `test` and `hf` extras.
 
+- Research governance: PR template, CODEOWNERS, `docs/research/` with the claims table and a pre-registered H5/H6 protocol, `benchmarks/scaling_study.py`, `benchmarks/h5/` (distillation and evaluation scripts).
+- `bypass_transformer_with_subq(..., return_tuple_arity=...)` for Hugging Face releases whose attention call site unpacks 3 values.
+
+### Research results
+- H3 and H4 (linear time, flat streamed memory) measured on CPU, 1k to 64k tokens.
+- H5 not met: distilled wav2vec2-base-960h scores 8.23 % WER on test-clean against the teacher's 3.38 % (bound: gap <= 2.0), after 8 GPU-hours on dev-clean. H6 met in a weak sense: the gap does not grow from 10 s to 120 s. Details and the failed first attempts are in `docs/research/h5_h6_protocol.md`.
+
 ### Changed
 - The CLI zeroes the recurrence state before the first chunk and rejects `--seq-len` above 16384 with an error message. Worker-thread failures report a message and exit with status 1 instead of terminating the process.
 - A second cached-decoding step on a surgered Hugging Face model raises `NotImplementedError` instead of silently restarting from zero state.
@@ -24,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Documentation rewritten from measurements; the Metal backend, the constant-memory-regardless-of-context claim and the old benchmark table were removed because the code does not support them.
 
 ### Fixed
+- `SubQLinearAttention` runs the recurrent scan in fp32 under fp16/bf16 autocast; fp16 accumulation overflowed on utterance-length inputs.
 - GIL held during compute in the bindings.
 - Distillation trainer: per-token KD loss, layer pairing by name, hook buffers cleared.
 - `tests/download_audio.py` exits nonzero when the download fails.

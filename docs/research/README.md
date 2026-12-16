@@ -14,8 +14,8 @@ yet answered, and it is stated here as a hypothesis, not a result.
 | H2 | Streaming in pieces with carried state equals one pass | proven by test | `tests/test_cpp_stream_state.py`, `tests/test_model_boundaries.py` | outputs differ beyond rounding |
 | H3 | Time is linear in sequence length | measured | `benchmarks/scaling_study.py`, log-log slope of latency vs length | slope clearly above 1 at large lengths |
 | H4 | Peak memory of the streamed path does not grow with length | measured | same script | peak memory grows with length |
-| H5 | A softmax transformer can be distilled into this operator with small quality loss on speech | **open** | none | word error rate gap above a pre-registered bound |
-| H6 | The state size is enough for the long-range dependencies speech needs | **open** | none | accuracy on long-context probes falls with length |
+| H5 | A softmax transformer can be distilled into this operator with small quality loss on speech | measured, not met (FAIL) | `benchmarks/h5/`, `benchmarks/results/h5_h6_attempt3_20261215.json`: student 8.23 % vs teacher 3.38 % WER, gap 4.85 > 2.0, wav2vec2-base-960h, test-clean | word error rate gap above a pre-registered bound (it is) |
+| H6 | The state size is enough for the long-range dependencies speech needs | measured (PASS, weak) | same script: gap growth from 10 s to 120 s is -0.55 points (bound 1.0), 20 inputs per length. The student is 2 to 3 points behind the teacher at every length, so this shows the gap does not widen, not that the student matches the teacher | accuracy gap widening with length |
 
 ## Mathematics
 
@@ -40,10 +40,11 @@ Prior art the work builds on and must be compared against: Katharopoulos et al. 
 
 ## Experiments still needed (each needs data or compute that is not in this repository)
 
-1. **Distillation quality (H5).** Distil a small pretrained speech model (for example a
-   wav2vec2 or Whisper-tiny class encoder) with `subq_audio.surgery`, then report word error
-   rate on LibriSpeech test-clean against the teacher, with the bound fixed before the run.
-   Needs: dataset download, model weights, GPU hours.
+1. **Distillation quality (H5), second recipe.** Three attempts are recorded in
+   `h5_h6_protocol.md`; the best leaves a 4.85-point gap. Training loss kept falling while test WER
+   moved only from 9.08 % to 8.23 %, which points to overfitting on 2557 dev-clean utterances. This
+   reading is a hypothesis, not a result. A new pre-registered run on a larger training split
+   (for example train-clean-100) is the next test of it.
 2. **Long-context probe (H6).** Synthetic-free test on real long recordings: accuracy of
    keyword retrieval as the distance to the keyword grows.
 3. **Baselines.** Same model with softmax attention, with a sliding window, and with a Mamba-style

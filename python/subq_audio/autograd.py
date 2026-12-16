@@ -794,12 +794,22 @@ class SubQLinearAttention(nn.Module):
         else:
             decay_w = self.raw_decay
 
-        out, next_state = chunkwise_flash_linear_attention(
-            Q, K, V, decay_w,
-            past_state=past_state,
-            attention_mask=attention_mask,
-            is_causal=self.is_causal,
-        )
+        # The recurrent state S accumulates phi(K)^T V over the whole sequence; in fp16 it overflows
+        # on utterance-length inputs (observed as NaN under autocast), so the scan runs in fp32.
+        io_dtype = Q.dtype
+        if io_dtype in (torch.float16, torch.bfloat16):
+            Q, K, V = Q.float(), K.float(), V.float()
+            decay_w = decay_w.float()
+            if isinstance(past_state, torch.Tensor):
+                past_state = past_state.float()
+        with torch.autocast(device_type=Q.device.type, enabled=False):
+            out, next_state = chunkwise_flash_linear_attention(
+                Q, K, V, decay_w,
+                past_state=past_state,
+                attention_mask=attention_mask,
+                is_causal=self.is_causal,
+            )
+        out = out.to(io_dtype)
 
         # Apply per-head RMSNorm
         if self.head_norm is not None:

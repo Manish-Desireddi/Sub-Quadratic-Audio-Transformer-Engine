@@ -186,6 +186,7 @@ def bypass_transformer_with_subq(
     use_data_dependent_gating: bool = True,
     copy_weights: bool = True,
     verbose: bool = False,
+    return_tuple_arity: int = 2,
 ) -> Tuple[nn.Module, List[Dict[str, Any]]]:
     """
     Performs cross-architecture surgery on a PyTorch Transformer model, replacing
@@ -204,6 +205,8 @@ def bypass_transformer_with_subq(
         use_data_dependent_gating: Whether to enable dynamic x_t projection for decay.
         copy_weights: Whether to copy teacher projection weights in-place.
         verbose: If True, prints telemetry for each modified module.
+        return_tuple_arity: Length of the tuple the replaced block returns. Hugging Face call sites
+            differ: Llama and Whisper unpack 2 values, Wav2Vec2 unpacks 3.
 
     Returns:
         Tuple of (modified_model, list_of_replaced_module_metadata).
@@ -329,8 +332,8 @@ def bypass_transformer_with_subq(
                             if core_attn.gate_proj.bias is not None:
                                 core_attn.gate_proj.bias.zero_()
 
-                # Wrap with HF drop-in adapter (2-tuple contract)
-                replacement = SubQBypassAttention(core_attn, return_tuple_arity=2)
+                # Wrap with HF drop-in adapter
+                replacement = SubQBypassAttention(core_attn, return_tuple_arity=return_tuple_arity)
                 setattr(current_module, child_name, replacement)
 
                 info = {
