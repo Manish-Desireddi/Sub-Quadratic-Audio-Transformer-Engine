@@ -30,6 +30,8 @@ def main():
     ap.add_argument("--lr2", type=float, default=5e-5)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--init", type=Path, default=None, help="continue from this checkpoint's weights")
+    ap.add_argument("--split", default="dev-clean", help="LibriSpeech training split; never test-clean")
+    ap.add_argument("--save-every", type=float, default=0, help="minutes between crash-safety checkpoints")
     ap.add_argument("--cosine", action="store_true", help="decay the learning rate to zero over each stage")
     args = ap.parse_args()
 
@@ -42,18 +44,18 @@ def main():
     if args.init:
         student.load_state_dict(torch.load(args.init, map_location=device, weights_only=False)["state"])
 
-    items = common.load_split(args.data / "LibriSpeech", "dev-clean")
-    waves = []
-    for path, text in items:
-        w = common.load_wave(path)
-        if w.numel() <= args.max_seconds * 16000:
-            waves.append((w, text))
-    print(f"{len(waves)} dev-clean utterances <= {args.max_seconds}s", flush=True)
+    assert not args.split.startswith("test"), "the evaluation split must never be trained on"
+    items = common.load_split(args.data / "LibriSpeech", args.split)
+    # Paths, not waveforms: train-clean-100 would not fit in RAM as float32.
+    import soundfile as sf
+    utts = [(path, text) for path, text in items if sf.info(str(path)).frames <= args.max_seconds * 16000]
+    print(f"{len(utts)} {args.split} utterances <= {args.max_seconds}s", flush=True)
 
     def batches():
         while True:
-            random.shuffle(waves)
-            yield from waves
+            random.shuffle(utts)
+            for path, text in utts:
+                yield common.load_wave(path), text
 
     stream = batches()
     scaler = torch.amp.GradScaler()
@@ -67,6 +69,7 @@ def main():
         opt = torch.optim.AdamW(params, lr=lr, weight_decay=0.0)
         deadline = time.time() + minutes * 60
         step, t0, skipped = 0, time.time(), 0
+        last_save = time.time()
         # eval(), not train(): Wav2Vec2 layerdrop (0.1) would skip layers at random, which
         # shortens hidden_states and silently misaligns the layer-wise targets.
         student.eval()
@@ -98,6 +101,9 @@ def main():
             scaler.update()
             opt.zero_grad(set_to_none=True)
             step += 1
+            if args.save_every and time.time() - last_save > args.save_every * 60:
+                torch.save({"state": student.state_dict(), "log": log, "args": vars(args)}, args.out.with_suffix(".partial.pt"))
+                last_save = time.time()
             if step % 5 == 0:
                 rec = {"stage": name, "step": step, "loss": total, "skipped": skipped, "elapsed_min": (time.time() - t0) / 60}
                 log.append(rec)

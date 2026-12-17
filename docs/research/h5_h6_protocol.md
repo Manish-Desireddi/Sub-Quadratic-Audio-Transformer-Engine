@@ -66,3 +66,19 @@ Stage-2 training loss fell from about 0.13 to about 0.04 while WER improved by 0
 extra budget did not carry over to unseen speakers; overfitting to dev-clean is the leading
 explanation and is untested. Per the amendment above, no further run with this recipe and budget.
 Results: `benchmarks/results/h5_h6_attempt3_20261215.json`. Hardware: RTX 4050 Laptop GPU, torch 2.11.0+cu128.
+
+### Attempt 4 (decided 2026-12-17, before it runs)
+Reason: attempt 3 cut training loss from about 0.13 to 0.04 but test WER only from 9.08 % to 8.23 %,
+after about 15 passes over the 2557 dev-clean utterances. The hypothesis is that the student
+overfits the small training set. Attempt 4 tests it by changing only the training data.
+
+- Training data: LibriSpeech `train-clean-100` (28,539 utterances, utterances up to 16 s used).
+  `test-clean` is never read during training; `distill.py` refuses a split named `test*`.
+- Initialisation: the attempt-3 weights (themselves trained on dev-clean only).
+- Recipe otherwise unchanged: stage 2 only (logit KD plus 0.5 x CTC), AdamW, learning rate 1e-4
+  decayed to zero by a cosine schedule, one utterance per micro-batch, 8 accumulation steps.
+- Budget: 600 minutes of stage 2 on one RTX 4050, about 18 cumulative GPU-hours over all attempts.
+- Selection: the final checkpoint, evaluated once on full `test-clean` and the H6 set. No
+  intermediate test evaluation, no checkpoint picking, no further attempt after this one with
+  this recipe whatever the outcome. A partial checkpoint is saved every 30 minutes for crash recovery only.
+- Pass criteria unchanged: H5 gap <= 2.0 points; H6 gap growth <= 1.0 point.
