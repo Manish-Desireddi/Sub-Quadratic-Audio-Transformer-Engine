@@ -82,3 +82,34 @@ overfits the small training set. Attempt 4 tests it by changing only the trainin
   intermediate test evaluation, no checkpoint picking, no further attempt after this one with
   this recipe whatever the outcome. A partial checkpoint is saved every 30 minutes for crash recovery only.
 - Pass criteria unchanged: H5 gap <= 2.0 points; H6 gap growth <= 1.0 point.
+
+#### Attempt 4 status: stopped, not evaluated
+The run ended at 292 of 600 minutes (step 2540) when its session closed. The optimizer state was not
+saved, so it cannot continue as registered. It was then abandoned because of the finding below; its
+partial checkpoint was never evaluated on test-clean.
+
+### Operator defect found 2026-12-23
+Attempts 1 to 4 used a bidirectional operator, `fwd + bwd - v`, that gave each frame a negative weight
+on itself (layer means -0.68 to -0.94 for the attempt-3 student, one dev-clean utterance). It is
+replaced by a single joint normalisation (ADR-0007 item 7). The results above stand as measurements
+of the old operator at commit `2c00c4e` and say nothing about the new one. Whether the defect
+contributed to the H5 gap is untested. A run with the new operator needs its own pre-registration.
+
+### Attempt 5 (registered 2026-12-24, before it runs)
+First run with the joint-normalised operator, on a hosted GPU (Kaggle, two T4s).
+
+- Initialisation: the teacher's weights. No earlier student is reused: those were fitted to the old
+  operator, and all of them saw dev-clean.
+- Training data: `train-clean-100`, utterances up to 16 s. Validation: `dev-clean`, now unseen by the student.
+- Recipe: stage 1 layer-wise matching, 4,000 steps at 5e-4; stage 2 logit KD plus 0.5 x CTC, 24,000
+  steps at 5e-5 (about 7.2 epochs); each stage decays to zero by cosine; AdamW, 8 utterances per step, seed 0.
+- Budget in optimizer steps, not minutes, so that session limits and GPU speed do not change the recipe.
+  Sessions are chained through checkpoints holding the optimizer, loss-scaler and data-order state.
+- Before registration the recipe ran for 60 + 60 steps on dev-clean to measure speed. Those weights were
+  discarded. Expected cost: about 18 hours on two T4s.
+- Code: the sources packed into the hosted notebook, archive sha256
+  `7dfdd20ca4617d919db4662711b19797dbe8a1adda9f28f9dbc5a6ead044fdd6`.
+- Selection: the final checkpoint only. It is scored on dev-clean first, then once on test-clean and the
+  H6 set, whatever dev-clean shows.
+- Limitation: test-clean has already been scored for attempts 1 to 3, so it is not a fresh test set.
+- Pass criteria unchanged: H5 gap <= 2.0 points; H6 gap growth <= 1.0 point.
