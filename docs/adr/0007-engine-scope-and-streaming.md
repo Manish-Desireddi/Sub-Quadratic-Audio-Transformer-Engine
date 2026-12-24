@@ -32,10 +32,13 @@ sequence, memory independent of the sequence, and a state that survives across c
    would change the outputs of every trained model or every kernel benchmark, so they stay
    separate and each is documented as its own operator (P-010, P-013). `AudioTransformerEngine`
    sends float32 CUDA tensors and NumPy arrays to the C++ kernels and everything else to PyTorch.
-7. Bidirectional blocks. The non-causal mode is defined as `fwd + bwd - v`, where each scan is
-   normalised separately, and its adjoint matches that definition exactly (gradient tests pass).
-   It is not the single joint normalisation `(N_f + N_b - d_N) / (Z_f + Z_b - d_Z)`. The
-   definition is kept because trained encoder distillation depends on it (P-012).
+7. Bidirectional blocks. The non-causal mode is one normalised average over past and future,
+   `(N_f + N_b - N_self) / (Z_f + Z_b - Z_self)`: both scans include the current token, so its
+   term is removed once from each sum. Weights are non-negative and sum to one.
+   Superseded 2026-12-23: the mode was `fwd + bwd - v` with each scan normalised separately. That
+   assumes a token's own weight is 1 in each direction; it is close to 0, so the subtraction left
+   it near -1 (layer means -0.68 to -0.94 in the attempt-3 speech student). Checkpoints trained
+   with the old form are not compatible with the new one (P-012).
 8. Hugging Face caches. A surgered model cannot keep SubQ state inside a `Cache` and the block
    never advances the cache length, so a second step on the same cache would silently restart
    from zero state. The adapter raises `NotImplementedError` on that second use; use

@@ -99,15 +99,22 @@ def _longest_main_thread_stall(call):
 
 @pytest.mark.parametrize("op", ["forward", "backward"])
 def test_compute_releases_the_gil(op):
-    engine = _C.SubQEngine(32 * 1024 * 1024, 0)
-    shape = (1, 150000, 64) if op == "forward" else (1, 30000, 64)
-    q, k, v = (_rand(*shape) for _ in range(3))
-    call = (lambda: engine.forward(q, k, v, 0.95)) if op == "forward" else (lambda: engine.backward(q, q, k, v, 0.95))
     import time
-    t0 = time.perf_counter()
-    call()
-    elapsed = time.perf_counter() - t0
-    assert elapsed > 0.05, f"workload too small to observe a stall ({elapsed:.3f}s)"
+
+    engine = _C.SubQEngine(256 * 1024 * 1024, 0)
+    tokens = 150000 if op == "forward" else 30000
+    # A held GIL shows up as a stall as long as the call, so the call has to outlast the stall limit
+    # by a clear margin. How many tokens that takes differs a lot between CPU and GPU builds.
+    for _ in range(5):
+        q, k, v = (_rand(1, tokens, 64) for _ in range(3))
+        call = (lambda: engine.forward(q, k, v, 0.95)) if op == "forward" else (lambda: engine.backward(q, q, k, v, 0.95))
+        t0 = time.perf_counter()
+        call()
+        elapsed = time.perf_counter() - t0
+        if elapsed >= 0.25:
+            break
+        tokens *= 2
+    assert elapsed >= 0.25, f"workload too small to observe a stall ({elapsed:.3f}s for {tokens} tokens)"
     assert _longest_main_thread_stall(call) < max(0.1, elapsed / 3)
 
 

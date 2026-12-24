@@ -29,6 +29,14 @@ namespace py = pybind11;
 // in by this much; the Python layer reads the same value from the module.
 constexpr float kDecayClampEps = 1e-6f;
 
+// Where the kernels' buffers live. Context validation reads head_decay through this flag, so a
+// device pointer labelled as host memory is dereferenced on the CPU and crashes.
+#if defined(USE_CUDA) || defined(USE_HIP)
+constexpr bool kBuffersOnHost = false;
+#else
+constexpr bool kBuffersOnHost = true;
+#endif
+
 py::dict get_device_info() {
     py::dict info;
 #if defined(USE_CUDA)
@@ -245,12 +253,12 @@ public:
                 }
 
                 AttentionContext ctx;
-                ctx.Q = { {batch, current_chunk, d_model}, {}, PrecisionMode::FP32, d_Q, true };
-                ctx.K = { {batch, current_chunk, d_model}, {}, PrecisionMode::FP32, d_K, true };
-                ctx.V = { {batch, current_chunk, d_model}, {}, PrecisionMode::FP32, d_V, true };
+                ctx.Q = { {batch, current_chunk, d_model}, {}, PrecisionMode::FP32, d_Q, kBuffersOnHost };
+                ctx.K = { {batch, current_chunk, d_model}, {}, PrecisionMode::FP32, d_K, kBuffersOnHost };
+                ctx.V = { {batch, current_chunk, d_model}, {}, PrecisionMode::FP32, d_V, kBuffersOnHost };
                 // The kernels keep the state in float32 whatever the device supports.
-                ctx.S = { {batch * num_heads, head_dim, head_dim}, {}, PrecisionMode::FP32, d_S, true };
-                ctx.O = { {batch, current_chunk, d_model}, {}, PrecisionMode::FP32, d_O, true };
+                ctx.S = { {batch * num_heads, head_dim, head_dim}, {}, PrecisionMode::FP32, d_S, kBuffersOnHost };
+                ctx.O = { {batch, current_chunk, d_model}, {}, PrecisionMode::FP32, d_O, kBuffersOnHost };
                 ctx.decay_factor = decay_factor;
                 ctx.num_heads = num_heads;
                 ctx.head_decay = d_decay;
@@ -314,11 +322,11 @@ public:
             }
 
             AttentionContext ctx;
-            ctx.Q = { {batch, seq_len, d_model}, {}, PrecisionMode::FP32, reinterpret_cast<void*>(q_ptr), false };
-            ctx.K = { {batch, seq_len, d_model}, {}, PrecisionMode::FP32, reinterpret_cast<void*>(k_ptr), false };
-            ctx.V = { {batch, seq_len, d_model}, {}, PrecisionMode::FP32, reinterpret_cast<void*>(v_ptr), false };
-            ctx.O = { {batch, seq_len, d_model}, {}, PrecisionMode::FP32, reinterpret_cast<void*>(o_ptr), false };
-            ctx.S = { {batch * num_heads, head_dim, head_dim}, {}, PrecisionMode::FP32, d_S, false };
+            ctx.Q = { {batch, seq_len, d_model}, {}, PrecisionMode::FP32, reinterpret_cast<void*>(q_ptr), kBuffersOnHost };
+            ctx.K = { {batch, seq_len, d_model}, {}, PrecisionMode::FP32, reinterpret_cast<void*>(k_ptr), kBuffersOnHost };
+            ctx.V = { {batch, seq_len, d_model}, {}, PrecisionMode::FP32, reinterpret_cast<void*>(v_ptr), kBuffersOnHost };
+            ctx.O = { {batch, seq_len, d_model}, {}, PrecisionMode::FP32, reinterpret_cast<void*>(o_ptr), kBuffersOnHost };
+            ctx.S = { {batch * num_heads, head_dim, head_dim}, {}, PrecisionMode::FP32, d_S, kBuffersOnHost };
             ctx.decay_factor = decay_factor;
             ctx.num_heads = num_heads;
             ctx.head_decay = reinterpret_cast<const float*>(head_decay_ptr);

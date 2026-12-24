@@ -294,17 +294,20 @@ def _raw_chunkwise_backward(
 DEFAULT_INFERENCE_SEGMENT = 2048
 
 
+def _expand_decay(decay_w: torch.Tensor, B: int, H: int, T: int) -> torch.Tensor:
+    """Decay logits broadcast to [B, H, T] from the supported layouts."""
+    if decay_w.ndim == 0:
+        decay_w = decay_w.view(1, 1, 1)
+    elif decay_w.ndim == 1:
+        decay_w = decay_w.view(1, H, 1) if decay_w.shape[0] == H else decay_w.view(1, 1, -1)
+    elif decay_w.ndim == 2:
+        decay_w = decay_w.view(B, 1, T) if decay_w.shape[1] == T else decay_w.view(B, H, 1)
+    return decay_w.expand(B, H, T)
+
+
 def _expand_log_gamma(decay_w: torch.Tensor, B: int, H: int, T: int) -> torch.Tensor:
     """log(sigmoid(w)) broadcast to [B, H, T] from the supported decay layouts."""
-    if decay_w.ndim == 0:
-        return -F.softplus(-decay_w).view(1, 1, 1).expand(B, H, T)
-    if decay_w.ndim == 1:
-        shape = (1, H, 1) if decay_w.shape[0] == H else (1, 1, -1)
-        return -F.softplus(-decay_w).view(*shape).expand(B, H, T)
-    if decay_w.ndim == 2:
-        shape = (B, 1, T) if decay_w.shape[1] == T else (B, H, 1)
-        return -F.softplus(-decay_w).view(*shape).expand(B, H, T)
-    return -F.softplus(-decay_w).expand(B, H, T)
+    return -F.softplus(-_expand_decay(decay_w, B, H, T))
 
 
 def _single_direction_causal_scan(
@@ -316,6 +319,7 @@ def _single_direction_causal_scan(
     chunk_size: int = 64,
     valid_mask: Optional[torch.Tensor] = None,
     segment_size: Optional[int] = None,
+    normalize: bool = True,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """
     Core causal chunkwise scan engine with D^{-0.5} query scaling and running denominator normalizer Z_t.
@@ -324,6 +328,9 @@ def _single_direction_causal_scan(
     The numerator and the denominator are one scan over [V | 1]. Without a gradient the sequence
     is processed in segments of `segment_size` tokens (default DEFAULT_INFERENCE_SEGMENT, 0 for a
     single pass) with the state carried between them.
+
+    With `normalize=False` the raw [numerator | denominator] is returned in the accumulation dtype,
+    so the bidirectional mode can add both directions before dividing.
     """
     B, H, T, D = q.shape
     Dv = v.shape[-1]
@@ -395,22 +402,67 @@ def _single_direction_causal_scan(
         scanned, state = _raw_chunkwise_scan(
             phi_q, phi_k, torch.cat([v_s, ones], dim=-1), lg_s, past_state=state, chunk_size=chunk_size
         )
-        seg_out = scanned[..., :Dv] / torch.clamp(scanned[..., Dv:], min=1e-5)
-        if vm is not None:
-            seg_out = seg_out * vm
+        if normalize:
+            seg_out = scanned[..., :Dv] / torch.clamp(scanned[..., Dv:], min=1e-5)
+            if vm is not None:
+                seg_out = seg_out * vm
+            seg_out = seg_out.to(q.dtype)
+        else:
+            seg_out = scanned
 
         if seg == T:
-            out = seg_out.to(q.dtype)
+            out = seg_out
         else:
             if out is None:
-                out = torch.empty((B, H, T, Dv), dtype=q.dtype, device=seg_out.device)
-            out[:, :, start:end] = seg_out.to(q.dtype)
+                out = torch.empty((B, H, T, seg_out.shape[-1]), dtype=seg_out.dtype, device=seg_out.device)
+            out[:, :, start:end] = seg_out
 
     S_next = state[..., :Dv].contiguous()
     # Attach normalizer state Z to matrix state S for seamless O(1) caching
     setattr(S_next, "Z", state[..., Dv:].contiguous())
 
     return out.contiguous(), S_next
+
+
+def _bidirectional_scan(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    decay_w: Union[torch.Tensor, float],
+    past_state: Optional[Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]] = None,
+    chunk_size: int = 64,
+    valid_mask: Optional[torch.Tensor] = None,
+    segment_size: Optional[int] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    Non-causal attention as one normalised average over past and future:
+    (N_fwd + N_bwd - N_self) / (Z_fwd + Z_bwd - Z_self).
+
+    Both scans include the current token, so its term is removed once from each sum. Normalising
+    the directions separately and subtracting v instead gives the token a weight near -1.
+    """
+    B, H, T, D = q.shape
+    cdt = torch.float32 if q.dtype in (torch.float16, torch.bfloat16) else q.dtype
+    decay = _expand_decay(torch.as_tensor(decay_w, dtype=cdt, device=q.device), B, H, T)
+
+    fwd, next_state = _single_direction_causal_scan(
+        q, k, v, decay, past_state=past_state, chunk_size=chunk_size, valid_mask=valid_mask,
+        segment_size=segment_size, normalize=False,
+    )
+    bwd, _ = _single_direction_causal_scan(
+        q.flip(2), k.flip(2), v.flip(2), decay.flip(2), chunk_size=chunk_size,
+        valid_mask=valid_mask.flip(2) if valid_mask is not None else None,
+        segment_size=segment_size, normalize=False,
+    )
+    total = fwd + bwd.flip(2)
+
+    z_self = (feature_map(q.to(cdt)) * feature_map(k.to(cdt))).sum(-1, keepdim=True) / math.sqrt(D)
+    if valid_mask is not None:
+        z_self = z_self * valid_mask.to(cdt)
+    out = (total[..., :-1] - z_self * v.to(cdt)) / torch.clamp(total[..., -1:] - z_self, min=1e-5)
+    if valid_mask is not None:
+        out = out * valid_mask.to(cdt)
+    return out.to(q.dtype), next_state
 
 
 def chunkwise_flash_linear_attention(
@@ -444,34 +496,11 @@ def chunkwise_flash_linear_attention(
             segment_size=segment_size,
         )
     else:
-        # Bidirectional scan for non-causal encoder blocks (e.g. WhisperEncoder, BertModel)
-        # 1. Forward scan (past-to-present)
-        out_fwd, next_state = _single_direction_causal_scan(
+        # Encoder blocks (e.g. WhisperEncoder, BertModel)
+        out, next_state = _bidirectional_scan(
             q, k, v, decay_w, past_state=past_state, chunk_size=chunk_size, valid_mask=valid_mask,
             segment_size=segment_size,
         )
-
-        # 2. Reverse scan (future-to-past)
-        q_rev = torch.flip(q, dims=[2])
-        k_rev = torch.flip(k, dims=[2])
-        v_rev = torch.flip(v, dims=[2])
-        decay_w_rev = torch.flip(decay_w, dims=[-1]) if isinstance(decay_w, torch.Tensor) and decay_w.ndim >= 2 else decay_w
-        vm_rev = torch.flip(valid_mask, dims=[2]) if valid_mask is not None else None
-
-        out_bwd_raw, _ = _single_direction_causal_scan(
-            q_rev, k_rev, v_rev, decay_w_rev, past_state=None, chunk_size=chunk_size, valid_mask=vm_rev,
-            segment_size=segment_size,
-        )
-        out_bwd = torch.flip(out_bwd_raw, dims=[2])
-
-        # 3. Deduplicate self-attention diagonal (in normalized linear attention, self-interaction = v)
-        diag = v
-        if valid_mask is not None:
-            diag = diag * valid_mask.expand_as(diag)
-
-        out = out_fwd + out_bwd - diag
-        if valid_mask is not None:
-            out = out * valid_mask.expand_as(out)
 
     if is_3d:
         out = out.squeeze(1)
@@ -479,7 +508,7 @@ def chunkwise_flash_linear_attention(
     return out.contiguous(), next_state
 
 
-def _single_direction_causal_backward(
+def _attention_backward(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -487,101 +516,67 @@ def _single_direction_causal_backward(
     grad_output: torch.Tensor,
     chunk_size: int = 64,
     valid_mask: Optional[torch.Tensor] = None,
+    is_causal: bool = True,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """
-    Computes exact analytical reverse adjoint gradients for single-direction causal Flash Linear Attention
-    with quotient rule backpropagation through the running normalizer Z_t.
+    Analytic adjoint of the normalised attention, causal or bidirectional. The quotient rule is
+    applied once to the full numerator and denominator, then each scan direction is reversed.
     """
-    orig_w = decay_w
     B, H, T, D = q.shape
     scale = 1.0 / math.sqrt(D)
 
     phi_q = feature_map(q) * scale
     phi_k = feature_map(k)
-
-    if decay_w.ndim == 0:
-        log_gamma = -F.softplus(-decay_w).view(1, 1, 1).expand(B, H, T)
-    elif decay_w.ndim == 1:
-        if decay_w.shape[0] == H:
-            log_gamma = -F.softplus(-decay_w).view(1, H, 1).expand(B, H, T)
-        else:
-            log_gamma = -F.softplus(-decay_w).view(1, 1, -1).expand(B, H, T)
-    elif decay_w.ndim == 2:
-        if decay_w.shape[1] == T:
-            log_gamma = -F.softplus(-decay_w).view(B, 1, T).expand(B, H, T)
-        else:
-            log_gamma = -F.softplus(-decay_w).view(B, H, 1).expand(B, H, T)
-    elif decay_w.ndim == 3:
-        if decay_w.shape == (B, H, T):
-            log_gamma = -F.softplus(-decay_w)
-        else:
-            log_gamma = -F.softplus(-decay_w).expand(B, H, T)
-    else:
-        log_gamma = -F.softplus(-decay_w).expand(B, H, T)
-
+    log_gamma = _expand_log_gamma(decay_w, B, H, T)
+    ones = torch.ones((B, H, T, 1), dtype=q.dtype, device=q.device)
     if valid_mask is not None:
         vm = valid_mask.expand(B, H, T, 1)
         phi_k = phi_k * vm
         v = v * vm
-        vm_2d = valid_mask.squeeze(-1).expand(B, H, T)
-        log_gamma = torch.where(vm_2d > 0, log_gamma, torch.zeros_like(log_gamma))
-        grad_output = grad_output * valid_mask.expand(B, H, T, D)
+        ones = ones * vm
+        log_gamma = torch.where(vm.squeeze(-1) > 0, log_gamma, torch.zeros_like(log_gamma))
+        grad_output = grad_output * vm
 
-    # Forward activations for quotient rule
-    N, _ = _raw_chunkwise_scan(phi_q, phi_k, v, log_gamma, chunk_size=chunk_size)
-    v_one = torch.ones((B, H, T, 1), dtype=q.dtype, device=q.device)
-    if valid_mask is not None:
-        v_one = v_one * valid_mask.expand(B, H, T, 1)
-    Z_vec, _ = _raw_chunkwise_scan(phi_q, phi_k, v_one, log_gamma, chunk_size=chunk_size)
-    Z_clamped = torch.clamp(Z_vec, min=1e-5)
+    # Numerator and denominator share one scan over [V | 1], as in the forward pass.
+    v1 = torch.cat([v, ones], dim=-1)
+    total, _ = _raw_chunkwise_scan(phi_q, phi_k, v1, log_gamma, chunk_size=chunk_size)
+    if not is_causal:
+        reverse = (phi_q.flip(2), phi_k.flip(2), v1.flip(2), log_gamma.flip(2))
+        bwd, _ = _raw_chunkwise_scan(*reverse, chunk_size=chunk_size)
+        z_self = (phi_q * phi_k).sum(-1, keepdim=True)
+        total = total + bwd.flip(2) - z_self * v1
 
-    # Quotient rule adjoints
-    dO_bar = grad_output / Z_clamped
-    dZ_bar = -(grad_output * N).sum(dim=-1, keepdim=True) / (Z_clamped * Z_clamped)
+    N = total[..., :-1]
+    Z = torch.clamp(total[..., -1:], min=1e-5)
+    dN = grad_output / Z
+    dZ = -(grad_output * N).sum(dim=-1, keepdim=True) / (Z * Z)
+    d_total = torch.cat([dN, dZ], dim=-1)
 
-    # Adjoint from N
-    dpq_N, dpk_N, dv_N, dlg_N = _raw_chunkwise_backward(
-        phi_q, phi_k, v, log_gamma, dO_bar, chunk_size=chunk_size
+    dphi_q, dphi_k, dv1, dlog_gamma = _raw_chunkwise_backward(
+        phi_q, phi_k, v1, log_gamma, d_total, chunk_size=chunk_size
     )
+    if not is_causal:
+        rev_q, rev_k, rev_v1, rev_lg = _raw_chunkwise_backward(
+            *reverse, d_total.flip(2), chunk_size=chunk_size
+        )
+        dz_self = (d_total * v1).sum(-1, keepdim=True)
+        dphi_q = dphi_q + rev_q.flip(2) - dz_self * phi_k
+        dphi_k = dphi_k + rev_k.flip(2) - dz_self * phi_q
+        dv1 = dv1 + rev_v1.flip(2) - z_self * d_total
+        dlog_gamma = dlog_gamma + rev_lg.flip(2)
 
-    # Adjoint from Z
-    dpq_Z, dpk_Z, _, dlg_Z = _raw_chunkwise_backward(
-        phi_q, phi_k, v_one, log_gamma, dZ_bar, chunk_size=chunk_size
-    )
-
-    # Combine adjoints
-    dphi_q = (dpq_N + dpq_Z) * scale
-    dphi_k = dpk_N + dpk_Z
-    dlog_gamma = dlg_N + dlg_Z
-
-    dQ = dphi_q * feature_map_prime(q)
+    dQ = dphi_q * scale * feature_map_prime(q)
     dK = dphi_k * feature_map_prime(k)
-    dV = dv_N
-
+    dV = dv1[..., :-1]
     if valid_mask is not None:
-        vm_exp = valid_mask.expand(B, H, T, D)
-        dQ = dQ * vm_exp
-        dK = dK * vm_exp
-        dV = dV * vm_exp
+        dQ, dK, dV = dQ * vm, dK * vm, dV * vm
+        dlog_gamma = torch.where(vm.squeeze(-1) > 0, dlog_gamma, torch.zeros_like(dlog_gamma))
 
-    dlog_gamma_flat = dlog_gamma.view(B, H, T)
-    if orig_w.ndim == 0:
-        dw = (dlog_gamma_flat * torch.sigmoid(-orig_w)).sum()
-    elif orig_w.ndim == 1:
-        if orig_w.shape[0] == H:
-            dw = (dlog_gamma_flat * torch.sigmoid(-orig_w).view(1, H, 1)).sum(dim=(0, 2))
-        else:
-            dw = (dlog_gamma_flat * torch.sigmoid(-orig_w).view(1, 1, -1)).sum(dim=(0, 1))
-    elif orig_w.ndim == 2:
-        if orig_w.shape[1] == T:
-            dw = (dlog_gamma_flat * torch.sigmoid(-orig_w).view(B, 1, T)).sum(dim=1)
-        else:
-            dw = (dlog_gamma_flat * torch.sigmoid(-orig_w).view(B, H, 1)).sum(dim=-1)
-    elif orig_w.ndim == 3:
-        dw = dlog_gamma_flat * torch.sigmoid(-orig_w)
-    else:
-        dw = dlog_gamma_flat.sum()
-
+    # Reduce to the caller's decay layout: the adjoint of broadcasting is a sum.
+    with torch.enable_grad():
+        w = decay_w.detach().requires_grad_(True)
+        expanded = _expand_log_gamma(w, B, H, T)
+    dw, = torch.autograd.grad(expanded, w, dlog_gamma)
     return dQ, dK, dV, dw
 
 
@@ -640,50 +635,9 @@ class SubQAttentionFunction(torch.autograd.Function):
             v = v.unsqueeze(1)
             grad_output = grad_output.unsqueeze(1)
 
-        if is_causal:
-            dQ, dK, dV, dw = _single_direction_causal_backward(
-                q, k, v, decay_w, grad_output, chunk_size=chunk_size, valid_mask=valid_mask
-            )
-        else:
-            # Full Multi-Directional Gradient Decomposition (is_causal=False)
-            # 1. Forward causal adjoint scan (past-to-present)
-            dQ_fwd, dK_fwd, dV_fwd, dw_fwd = _single_direction_causal_backward(
-                q, k, v, decay_w, grad_output, chunk_size=chunk_size, valid_mask=valid_mask
-            )
-
-            # 2. Reverse causal adjoint scan (future-to-past)
-            q_rev = torch.flip(q, dims=[2])
-            k_rev = torch.flip(k, dims=[2])
-            v_rev = torch.flip(v, dims=[2])
-            decay_w_rev = (
-                torch.flip(decay_w, dims=[-1])
-                if isinstance(decay_w, torch.Tensor) and decay_w.ndim >= 2
-                else decay_w
-            )
-            vm_rev = torch.flip(valid_mask, dims=[2]) if valid_mask is not None else None
-            dO_rev = torch.flip(grad_output, dims=[2])
-
-            dQ_bwd_raw, dK_bwd_raw, dV_bwd_raw, dw_bwd_raw = _single_direction_causal_backward(
-                q_rev, k_rev, v_rev, decay_w_rev, dO_rev, chunk_size=chunk_size, valid_mask=vm_rev
-            )
-            dQ_bwd = torch.flip(dQ_bwd_raw, dims=[2])
-            dK_bwd = torch.flip(dK_bwd_raw, dims=[2])
-            dV_bwd = torch.flip(dV_bwd_raw, dims=[2])
-            dw_bwd = (
-                torch.flip(dw_bwd_raw, dims=[-1])
-                if isinstance(decay_w, torch.Tensor) and decay_w.ndim >= 2
-                else dw_bwd_raw
-            )
-
-            # 3. In normalized linear attention, diagonal self-term is simply v, so dV_diag = grad_output
-            dO_masked = grad_output
-            if valid_mask is not None:
-                dO_masked = dO_masked * valid_mask.expand_as(dO_masked)
-
-            dQ = dQ_fwd + dQ_bwd
-            dK = dK_fwd + dK_bwd
-            dV = dV_fwd + dV_bwd - dO_masked
-            dw = dw_fwd + dw_bwd
+        dQ, dK, dV, dw = _attention_backward(
+            q, k, v, decay_w, grad_output, chunk_size=chunk_size, valid_mask=valid_mask, is_causal=is_causal
+        )
 
         if is_3d:
             dQ = dQ.squeeze(1)
