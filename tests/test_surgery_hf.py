@@ -61,7 +61,10 @@ def test_cached_generation_on_surgered_hf_model_fails_loudly():
 
 
 def test_surgery_return_tuple_arity_matches_the_call_site():
-    # Wav2Vec2 unpacks `hidden, weights, _ = self.attention(...)`; the default 2-tuple fails there.
+    # Wav2Vec2 unpacks 2 or 3 values depending on the transformers release; the other length must fail.
+    import inspect
+    import re
+
     pytest.importorskip("transformers")
     from transformers import Wav2Vec2Config, Wav2Vec2Model
     from subq_audio.surgery import bypass_transformer_with_subq
@@ -70,10 +73,13 @@ def test_surgery_return_tuple_arity_matches_the_call_site():
                          conv_dim=(16, 16), conv_stride=(5, 2), conv_kernel=(10, 3), num_feat_extract_layers=2,
                          num_conv_pos_embeddings=8, num_conv_pos_embedding_groups=2)
     model = Wav2Vec2Model(cfg).eval()
+    call_site = inspect.getsource(type(model.encoder.layers[0]).forward)
+    arity = len(re.search(r"([\w, ]+?)\s*=\s*self\.attention\(", call_site).group(1).split(","))
     x = torch.randn(1, 2000)
     with pytest.raises(ValueError):
-        bypass_transformer_with_subq(Wav2Vec2Model(cfg).eval(), target_select_suffixes=("attention",))[0](x)
-    student, info = bypass_transformer_with_subq(model, target_select_suffixes=("attention",), return_tuple_arity=3)
+        bypass_transformer_with_subq(Wav2Vec2Model(cfg).eval(), target_select_suffixes=("attention",),
+                                     return_tuple_arity=5 - arity)[0](x)
+    student, info = bypass_transformer_with_subq(model, target_select_suffixes=("attention",), return_tuple_arity=arity)
     assert len(info) == 2 and all(not i["is_causal"] for i in info)
     with torch.no_grad():
         assert student(x).last_hidden_state.shape[-1] == 32

@@ -136,7 +136,11 @@ class SubQBypassAttention(nn.Module):
         # because this block never updates it. The first call on a cache is an ordinary full
         # pass; a later call on the same object is a decode step that would restart from zero
         # state, so each block marks the cache and refuses its second use instead of returning wrong values.
-        cache_obj = past_key_value if past_key_value is not None else kwargs.get("past_key_values")
+        # The keyword has been renamed twice across transformers releases; missing the current name
+        # would skip this check and generate wrong tokens without any error.
+        cache_obj = next(
+            (c for c in (past_key_value, kwargs.get("past_key_values"), kwargs.get("cache")) if c is not None), None
+        )
         if use_cache and cache_obj is not None and not isinstance(cache_obj, torch.Tensor):
             seen_by = getattr(cache_obj, "_subq_seen_by", None)
             if seen_by is not None and id(self) in seen_by:
@@ -206,7 +210,7 @@ def bypass_transformer_with_subq(
         copy_weights: Whether to copy teacher projection weights in-place.
         verbose: If True, prints telemetry for each modified module.
         return_tuple_arity: Length of the tuple the replaced block returns. Hugging Face call sites
-            differ: Llama and Whisper unpack 2 values, Wav2Vec2 unpacks 3.
+            differ: Llama and Whisper unpack 2 values, Wav2Vec2 unpacks 3 in older releases and 2 in newer ones.
 
     Returns:
         Tuple of (modified_model, list_of_replaced_module_metadata).
