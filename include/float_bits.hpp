@@ -10,8 +10,8 @@
 #include <cstdint>
 #include <cstring>
 
-// Float classification on the bit pattern. The kernels are compiled with fast-math, which lets the
-// compiler assume NaN and inf never occur and delete std::isfinite, including in inline headers.
+// Float classification on the bit pattern, so that it does not depend on how a compiler treats
+// floating-point compares in the kernel files, which are built with relaxed math.
 namespace subq {
 
 // memcpy instead of std::bit_cast: the manylinux2014 toolchain (GCC 10) does not provide it.

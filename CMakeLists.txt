@@ -24,7 +24,9 @@ endif()
 if(MSVC)
     set(SUBQ_KERNEL_FAST_MATH $<$<COMPILE_LANGUAGE:CXX>:/fp:fast>)
 else()
-    set(SUBQ_KERNEL_FAST_MATH $<$<COMPILE_LANGUAGE:CXX>:-ffast-math>)
+    # Keep NaN and inf observable: with finite-math-only, Clang marks every float parameter as never
+    # NaN, so input validation inlined into a kernel file is optimised away.
+    set(SUBQ_KERNEL_FAST_MATH $<$<COMPILE_LANGUAGE:CXX>:-ffast-math> $<$<COMPILE_LANGUAGE:CXX>:-fno-finite-math-only>)
 endif()
 
 # Build Options

@@ -34,6 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Documentation rewritten from measurements; the Metal backend, the constant-memory-regardless-of-context claim and the old benchmark table were removed because the code does not support them.
 
 ### Fixed
+- Cached generation on a surgered Hugging Face model is refused again on transformers releases that pass the cache as `cache`; it ran and silently restarted from zero state at every step.
 - On GCC and Clang, fast-math removed the check that rejects a NaN or infinite decay, so the kernels accepted one.
 - The engine builds with GCC 10 (manylinux2014), which lacks `std::bit_cast`.
 - `SubQLinearAttention` runs the recurrent scan in fp32 under fp16/bf16 autocast; fp16 accumulation overflowed on utterance-length inputs.

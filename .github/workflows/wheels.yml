@@ -40,6 +40,9 @@ jobs:
           CIBW_ARCHS_WINDOWS: AMD64
           CIBW_BUILD: cp310-* cp311-* cp312-*
           CIBW_SKIP: "*-musllinux_*"
+          # New numpy releases ship no manylinux2014 wheels and their sdist needs a newer GCC than
+          # that image has, so the smoke test installs the newest version that has a wheel.
+          CIBW_ENVIRONMENT_LINUX: PIP_ONLY_BINARY=numpy,torch
           # Installing the wheel pulls torch; the import proves the extension module loads
           # and the device query reaches the compiled code.
           CIBW_TEST_COMMAND: >-
