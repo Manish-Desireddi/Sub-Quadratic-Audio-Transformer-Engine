@@ -53,13 +53,18 @@ jobs:
         run: |
           pip install -e ".[test]"
 
+      # tests/test_benchmarks.py and tests/test_equivalence.py read this file.
+      - name: Download Speech Sample
+        run: |
+          python tests/download_audio.py
+
       - name: Run Full Python Test Suite
         run: |
           python -m pytest tests/ -v --ignore=tests/test_quadratic.py
 
       - name: Run Python Benchmarks/Tests
         run: |
-          python tests/download_audio.py && python tests/benchmark_audio.py
+          python tests/benchmark_audio.py
 
   sanitizers:
     name: ASan/UBSan and Fuzzers

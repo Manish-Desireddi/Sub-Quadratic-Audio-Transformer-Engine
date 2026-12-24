@@ -22,6 +22,7 @@ Total: Exactly 70 test cases (5 per feature class).
 
 import math
 import os
+import re
 import struct
 import sys
 import tempfile
@@ -856,7 +857,8 @@ class TestTier1Feature10Packaging:
     def test_t1_f10_01_package_import_and_version(self):
         """TEST-T1-F10-01: Verify package imports and exposes __version__."""
         assert hasattr(subq_audio, "__version__")
-        assert subq_audio.__version__ == "1.0.1"
+        # The value itself is checked against pyproject.toml in tests/test_version_consistency.py.
+        assert re.fullmatch(r"\d+\.\d+\.\d+", subq_audio.__version__)
         assert hasattr(subq_audio, "AudioTransformerEngine")
         assert hasattr(subq_audio, "SubQuadraticAttention")
         assert hasattr(subq_audio, "SubQAttentionFunction")

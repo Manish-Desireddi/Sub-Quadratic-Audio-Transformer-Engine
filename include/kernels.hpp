@@ -7,12 +7,13 @@
 
 #pragma once
 
-#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
 #include <cmath>
 #include <limits>
+
+#include "float_bits.hpp"
 
 #if defined(_MSC_VER) && !defined(__restrict__)
 #define __restrict__ __restrict
@@ -34,9 +35,9 @@ template <typename T>
 inline bool is_subnormal_or_zero(T x) {
     static_assert(std::is_same_v<T, float> || std::is_same_v<T, double>);
     if constexpr (std::is_same_v<T, float>) {
-        return (std::bit_cast<std::uint32_t>(x) & 0x7F800000u) == 0u;
+        return (float_bits(x) & 0x7F800000u) == 0u;
     } else {
-        return (std::bit_cast<std::uint64_t>(x) & 0x7FF0000000000000ull) == 0ull;
+        return (float_bits(x) & 0x7FF0000000000000ull) == 0ull;
     }
 }
 

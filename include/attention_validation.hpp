@@ -8,7 +8,7 @@
 #pragma once
 
 #include "attention.hpp"
-#include <cmath>
+#include "float_bits.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -47,7 +47,7 @@ inline void check_tensor(const TensorDescriptor& t, const char* name, const char
 inline void check_decay(float decay_factor, const char* where) {
     // 0 (no memory) and 1 (no forgetting) are valid; outside [0, 1] the recurrence diverges
     // or oscillates.
-    if (!std::isfinite(decay_factor) || decay_factor < 0.0f || decay_factor > 1.0f) {
+    if (!is_finite(decay_factor) || decay_factor < 0.0f || decay_factor > 1.0f) {
         reject_context(where, "decay_factor must be finite and within [0, 1]");
     }
 }
