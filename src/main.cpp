@@ -538,7 +538,7 @@ int main(int argc, char **argv) {
   }
 
   if (show_version) {
-    std::cout << "SubQ Audio Transformer Engine v1.0.1 (" << get_backend_name()
+    std::cout << "SubQ Audio Transformer Engine v1.1.0 (" << get_backend_name()
               << " Backend)\n";
     return 0;
   }

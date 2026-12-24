@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v1.1.0] - 2026-12-24
+
 ### Added
 - Explicit recurrence state in the C++ engine and Python bindings (`state`, `num_heads`, `head_decay`), so a stream can be processed in chunks with the state carried across them.
 - Chunk-parallel CUDA/HIP forward scan; 4096-token chunk at d_model 256 went from 138 ms to 2.1 ms on an RTX 4050.
@@ -32,6 +34,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Documentation rewritten from measurements; the Metal backend, the constant-memory-regardless-of-context claim and the old benchmark table were removed because the code does not support them.
 
 ### Fixed
+- On GCC and Clang, fast-math removed the check that rejects a NaN or infinite decay, so the kernels accepted one.
+- The engine builds with GCC 10 (manylinux2014), which lacks `std::bit_cast`.
 - `SubQLinearAttention` runs the recurrent scan in fp32 under fp16/bf16 autocast; fp16 accumulation overflowed on utterance-length inputs.
 - GIL held during compute in the bindings.
 - `SubQEngine.forward(head_decay=...)` crashed with an access violation on CUDA builds: device buffers were labelled as host memory.

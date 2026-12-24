@@ -2,12 +2,12 @@
 
 ## Supported Versions
 
-Currently, only the latest release (`main` branch / `v1.x`) receives security updates.
+Currently, only the latest release (`master` branch / `v1.1.x`) receives security updates.
 
 | Version | Supported          |
 | ------- | ------------------ |
-| v1.0.x  | :white_check_mark: |
-| < 1.0   | :x:                |
+| v1.1.x  | :white_check_mark: |
+| < 1.1   | :x:                |
 
 ## Reporting a Vulnerability
 

@@ -4,7 +4,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "subq_audio"
-version = "1.0.1"
+version = "1.1.0"
 description = "Linear-time causal attention with explicit recurrence state for streaming audio, with C++/CUDA/HIP kernels and PyTorch bindings"
 readme = "README.md"
 requires-python = ">=3.10"
