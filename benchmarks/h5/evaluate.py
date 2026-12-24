@@ -1,4 +1,4 @@
-"""H5 (test-clean WER, teacher vs student) and H6 (gap vs context length). Writes JSON."""
+"""H5 (WER on test-clean, teacher vs student) and H6 (gap vs context length). Writes JSON."""
 import argparse
 import json
 import time
@@ -16,7 +16,8 @@ def main():
     ap.add_argument("--data", type=Path, required=True)
     ap.add_argument("--ckpt", type=Path, required=True)
     ap.add_argument("--out", type=Path, required=True)
-    ap.add_argument("--limit", type=int, default=0, help="debug only: first N test utterances")
+    ap.add_argument("--split", default="test-clean", help="dev-clean for validation; test-clean once, at the end")
+    ap.add_argument("--limit", type=int, default=0, help="debug only: first N utterances")
     ap.add_argument("--h6-lengths", type=int, nargs="+", default=[10, 30, 60, 120])
     ap.add_argument("--h6-count", type=int, default=20)
     args = ap.parse_args()
@@ -25,10 +26,14 @@ def main():
     device = torch.device("cuda")
     processor = Wav2Vec2Processor.from_pretrained(common.TEACHER_ID)
     teacher, student = common.build_teacher_and_student(device)
-    student.load_state_dict(torch.load(args.ckpt, map_location=device, weights_only=False)["state"])
+    ckpt = torch.load(args.ckpt, map_location=device, weights_only=False)
+    if ckpt.get("operator") != common.OPERATOR:
+        raise SystemExit(f"{args.ckpt} was trained with operator {ckpt.get('operator')!r}, this checkout runs "
+                         f"{common.OPERATOR!r}; evaluate it at the commit that trained it")
+    student.load_state_dict(ckpt["state"])
     student.eval()
 
-    items = common.load_split(args.data / "LibriSpeech", "test-clean")
+    items = common.load_split(args.data / "LibriSpeech", args.split)
     if args.limit:
         items = items[: args.limit]
     waves = [(common.load_wave(p), t) for p, t in items]
@@ -65,7 +70,7 @@ def main():
         print("H6", target, h6[str(target)], flush=True)
     lo, hi = str(min(args.h6_lengths)), str(max(args.h6_lengths))
     h6_pass = (h6[hi]["gap"] - h6[lo]["gap"]) <= 1.0
-    out = {"h5": h5, "h6": {"by_length": h6, "bound": 1.0, "pass": h6_pass,
+    out = {"split": args.split, "h5": h5, "h6": {"by_length": h6, "bound": 1.0, "pass": h6_pass,
                             "gap_growth": h6[hi]["gap"] - h6[lo]["gap"]},
            "torch": torch.__version__, "gpu": torch.cuda.get_device_name(0)}
     args.out.parent.mkdir(parents=True, exist_ok=True)

@@ -11,6 +11,9 @@ import torch
 
 ROOT = Path(__file__).resolve().parents[2]
 TEACHER_ID = "facebook/wav2vec2-base-960h"
+# Weights only make sense with the attention definition they were trained on. Checkpoints up to
+# attempt 4 carry no tag: they used the separately normalised form (ADR-0007 item 7).
+OPERATOR = "bidirectional-joint-normalised"
 
 
 def use_checkout_sources():

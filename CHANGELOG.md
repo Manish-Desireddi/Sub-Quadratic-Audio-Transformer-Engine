@@ -21,9 +21,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Research results
 - H3 and H4 (linear time, flat streamed memory) measured on CPU, 1k to 64k tokens.
-- H5 not met: distilled wav2vec2-base-960h scores 8.23 % WER on test-clean against the teacher's 3.38 % (bound: gap <= 2.0), after 8 GPU-hours on dev-clean. H6 met in a weak sense: the gap does not grow from 10 s to 120 s. Details and the failed first attempts are in `docs/research/h5_h6_protocol.md`.
+- H5 and H6 met with the joint-normalised bidirectional operator: wav2vec2-base-960h distilled on train-clean-100 scores 4.02 % WER on test-clean against the teacher's 3.38 % (gap 0.64, bound 2.0), and the gap does not grow from 10 s to 120 s. One seed, bidirectional only. Earlier attempts that failed are recorded in `docs/research/h5_h6_protocol.md`.
 
 ### Changed
+- **Breaking for bidirectional checkpoints:** `SubQLinearAttention(is_causal=False)` is one normalised average over past and future instead of `fwd + bwd - v`, which gave each token a weight near -1 on itself. Weights trained with the old form need retraining. Causal mode is unchanged.
 - The CLI zeroes the recurrence state before the first chunk and rejects `--seq-len` above 16384 with an error message. Worker-thread failures report a message and exit with status 1 instead of terminating the process.
 - A second cached-decoding step on a surgered Hugging Face model raises `NotImplementedError` instead of silently restarting from zero state.
 - `--weights` and `load_weights` validate the file and report that it is not used by the kernels.
@@ -33,6 +34,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - `SubQLinearAttention` runs the recurrent scan in fp32 under fp16/bf16 autocast; fp16 accumulation overflowed on utterance-length inputs.
 - GIL held during compute in the bindings.
+- `SubQEngine.forward(head_decay=...)` crashed with an access violation on CUDA builds: device buffers were labelled as host memory.
+- Bidirectional mode reversed `[B, H]` decay over heads and did not reverse `[T]` decay over time in the backward scan.
 - Distillation trainer: per-token KD loss, layer pairing by name, hook buffers cleared.
 - `tests/download_audio.py` exits nonzero when the download fails.
 - `tests/test_version_consistency.py` no longer needs `tomllib` (Python 3.10).

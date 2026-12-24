@@ -113,3 +113,25 @@ First run with the joint-normalised operator, on a hosted GPU (Kaggle, two T4s).
   H6 set, whatever dev-clean shows.
 - Limitation: test-clean has already been scored for attempts 1 to 3, so it is not a fresh test set.
 - Pass criteria unchanged: H5 gap <= 2.0 points; H6 gap growth <= 1.0 point.
+
+#### Attempt 5 result: H5 PASS, H6 PASS
+Final checkpoint (4,000 + 24,000 steps), two chained sessions, 665 training minutes (about 11 hours) on
+two T4s. No utterance was dropped for a non-finite loss. The step count includes updates the fp16 loss
+scaler skipped on overflow; the scale fell at least once, and those updates were not counted. Scored on dev-clean, then once on test-clean, same script, teacher and metric.
+
+| Split | Teacher WER | Student WER | Gap (bound 2.0) | H6 gaps at 10 / 30 / 60 / 120 s | Growth (bound 1.0) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| dev-clean (2,703) | 3.17 % | 3.76 % | 0.59 | 0.57 / 0.45 / 0.11 / -1.13 | -1.70 |
+| test-clean (2,620) | 3.38 % | 4.02 % | 0.64 | 0.14 / -0.05 / -0.14 / -1.04 | -1.18 |
+
+What this does and does not show:
+- One seed and one teacher. There is no confidence interval on the gap.
+- H6 uses 20 inputs per length, so the negative gaps are not evidence that the student beats the teacher.
+- Operator, training data, initialisation and schedule all changed since attempt 3. The improvement cannot
+  be attributed to any one of them without an ablation.
+- The student is the bidirectional operator. This says nothing about the quality of the causal, streaming one.
+- test-clean had already been scored for attempts 1 to 3.
+
+The numbers in the result files were copied from the notebook log at full precision.
+Results: `benchmarks/results/h5_h6_attempt5_20261224.json` (test-clean),
+`benchmarks/results/h5_h6_attempt5_dev_clean_20261224.json`.
