@@ -1,0 +1,224 @@
+{
+  "host": "Windows-11-10.0.26300-SP0",
+  "processor": "AMD64 Family 25 Model 68 Stepping 1, AuthenticAMD",
+  "cpu_count": 16,
+  "python": "3.14.6",
+  "torch": "2.13.0+cpu",
+  "torch_threads": 8,
+  "config": {
+    "hidden": 256,
+    "heads": 4,
+    "segment": 2048,
+    "repeats": 5,
+    "lengths": [
+      1024,
+      2048,
+      4096,
+      8192,
+      16384,
+      32768,
+      65536
+    ],
+    "methods": [
+      "subq_stream",
+      "subq_whole",
+      "softmax_sdpa",
+      "softmax_naive"
+    ]
+  },
+  "rows": [
+    {
+      "method": "subq_stream",
+      "length": 1024,
+      "latency_s_median": 0.028873100000055274,
+      "latency_s_min": 0.018512399999963236,
+      "peak_rss_over_base_mb": 19.81640625
+    },
+    {
+      "method": "subq_stream",
+      "length": 2048,
+      "latency_s_median": 0.017672999999831518,
+      "latency_s_min": 0.016736600000058388,
+      "peak_rss_over_base_mb": 35.87109375
+    },
+    {
+      "method": "subq_stream",
+      "length": 4096,
+      "latency_s_median": 0.03792470000007597,
+      "latency_s_min": 0.035013899999739806,
+      "peak_rss_over_base_mb": 38.4765625
+    },
+    {
+      "method": "subq_stream",
+      "length": 8192,
+      "latency_s_median": 0.05204809999986537,
+      "latency_s_min": 0.050177500000245345,
+      "peak_rss_over_base_mb": 37.4921875
+    },
+    {
+      "method": "subq_stream",
+      "length": 16384,
+      "latency_s_median": 0.10302070000034291,
+      "latency_s_min": 0.09854840000025433,
+      "peak_rss_over_base_mb": 38.19921875
+    },
+    {
+      "method": "subq_stream",
+      "length": 32768,
+      "latency_s_median": 0.16901740000002974,
+      "latency_s_min": 0.16689550000000963,
+      "peak_rss_over_base_mb": 37.65625
+    },
+    {
+      "method": "subq_stream",
+      "length": 65536,
+      "latency_s_median": 0.33331719999978304,
+      "latency_s_min": 0.3307411000000684,
+      "peak_rss_over_base_mb": 37.78125
+    },
+    {
+      "method": "subq_whole",
+      "length": 1024,
+      "latency_s_median": 0.005489599999691563,
+      "latency_s_min": 0.005206499999985681,
+      "peak_rss_over_base_mb": 20.078125
+    },
+    {
+      "method": "subq_whole",
+      "length": 2048,
+      "latency_s_median": 0.010773400000289257,
+      "latency_s_min": 0.009552199999689037,
+      "peak_rss_over_base_mb": 36.3984375
+    },
+    {
+      "method": "subq_whole",
+      "length": 4096,
+      "latency_s_median": 0.02081640000005791,
+      "latency_s_min": 0.01906520000011369,
+      "peak_rss_over_base_mb": 55.65234375
+    },
+    {
+      "method": "subq_whole",
+      "length": 8192,
+      "latency_s_median": 0.043039300000145886,
+      "latency_s_min": 0.040845700000318175,
+      "peak_rss_over_base_mb": 73.3125
+    },
+    {
+      "method": "subq_whole",
+      "length": 16384,
+      "latency_s_median": 0.08690000000024156,
+      "latency_s_min": 0.08345989999997983,
+      "peak_rss_over_base_mb": 130.71875
+    },
+    {
+      "method": "subq_whole",
+      "length": 32768,
+      "latency_s_median": 0.19975019999992583,
+      "latency_s_min": 0.1880655999998453,
+      "peak_rss_over_base_mb": 257.2265625
+    },
+    {
+      "method": "subq_whole",
+      "length": 65536,
+      "latency_s_median": 0.3870120000001407,
+      "latency_s_min": 0.3658568999999261,
+      "peak_rss_over_base_mb": 417.4375
+    },
+    {
+      "method": "softmax_sdpa",
+      "length": 1024,
+      "latency_s_median": 0.0028777000002264685,
+      "latency_s_min": 0.0024021999997785315,
+      "peak_rss_over_base_mb": 8.6875
+    },
+    {
+      "method": "softmax_sdpa",
+      "length": 2048,
+      "latency_s_median": 0.006144200000107958,
+      "latency_s_min": 0.005959999999959109,
+      "peak_rss_over_base_mb": 9.3984375
+    },
+    {
+      "method": "softmax_sdpa",
+      "length": 4096,
+      "latency_s_median": 0.038932999999815365,
+      "latency_s_min": 0.0386198000001059,
+      "peak_rss_over_base_mb": 11.7578125
+    },
+    {
+      "method": "softmax_sdpa",
+      "length": 8192,
+      "latency_s_median": 0.10612100000025748,
+      "latency_s_min": 0.10019229999988966,
+      "peak_rss_over_base_mb": 15.48046875
+    },
+    {
+      "method": "softmax_sdpa",
+      "length": 16384,
+      "latency_s_median": 0.42123869999977614,
+      "latency_s_min": 0.4137700000001132,
+      "peak_rss_over_base_mb": 23.6171875
+    },
+    {
+      "method": "softmax_sdpa",
+      "length": 32768,
+      "latency_s_median": 1.5948382999999922,
+      "latency_s_min": 1.5404278000000886,
+      "peak_rss_over_base_mb": 40.2109375
+    },
+    {
+      "method": "softmax_sdpa",
+      "length": 65536,
+      "latency_s_median": 6.664771400000063,
+      "latency_s_min": 5.859037400000034,
+      "peak_rss_over_base_mb": 72.4296875
+    },
+    {
+      "method": "softmax_naive",
+      "length": 1024,
+      "latency_s_median": 0.009630599999582046,
+      "latency_s_min": 0.009479199999987031,
+      "peak_rss_over_base_mb": 38.51171875
+    },
+    {
+      "method": "softmax_naive",
+      "length": 2048,
+      "latency_s_median": 0.051125100000263046,
+      "latency_s_min": 0.04512089999980162,
+      "peak_rss_over_base_mb": 142.703125
+    },
+    {
+      "method": "softmax_naive",
+      "length": 4096,
+      "latency_s_median": 0.2496689999998125,
+      "latency_s_min": 0.2446754000002329,
+      "peak_rss_over_base_mb": 814.87890625
+    },
+    {
+      "method": "softmax_naive",
+      "length": 8192,
+      "latency_s_median": 1.3043158999998923,
+      "latency_s_min": 1.2524935000001278,
+      "peak_rss_over_base_mb": 2191.23046875
+    }
+  ],
+  "fits": {
+    "subq_stream": {
+      "latency_slope": 0.6622901408735404,
+      "memory_slope": 0.10437941686886679
+    },
+    "subq_whole": {
+      "latency_slope": 1.0323406714383632,
+      "memory_slope": 0.7145616219755172
+    },
+    "softmax_sdpa": {
+      "latency_slope": 1.8931350544352727,
+      "memory_slope": 0.5135397246724138
+    },
+    "softmax_naive": {
+      "latency_slope": 2.353226882196551,
+      "memory_slope": 2.000446848937052
+    }
+  }
+}

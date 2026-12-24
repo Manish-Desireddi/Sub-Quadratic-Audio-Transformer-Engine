@@ -41,6 +41,27 @@ Kernel time for a 4096-token chunk, single head, before and after the chunk-para
 
 Reproduce with `subq_cli --benchmark -s <chunk> -d <d_model> -n 50`. Numbers on other hardware are not published; run the command on yours.
 
+PyTorch layer against softmax, one causal attention layer on CPU (Ryzen, 8 threads), hidden size 256, 4 heads, streamed in 2,048-token segments. Softmax is `scaled_dot_product_attention` without its projections:
+
+| Tokens | This layer | Softmax |
+| :--- | :--- | :--- |
+| 2,048 | 18 ms, 36 MB | 6 ms, 9 MB |
+| 8,192 | 52 ms, 38 MB | 106 ms, 16 MB |
+| 65,536 | 0.33 s, 38 MB | 6.66 s, 72 MB |
+
+Softmax is faster and smaller on short inputs; this layer pays off beyond roughly 4,000 to 8,000 tokens. Timings on this laptop vary by up to about 2x between runs. Reproduce with `python benchmarks/scaling_study.py`; raw numbers are in `benchmarks/results/`.
+
+## Speech quality after distillation
+
+`facebook/wav2vec2-base-960h` with all 12 softmax attention layers replaced and distilled on LibriSpeech train-clean-100, scored on the full test-clean set under a pre-registered protocol:
+
+| | Teacher (softmax) | Student (this operator) | Bound |
+| :--- | :--- | :--- | :--- |
+| Word error rate | 3.38 % | 4.02 % (gap 0.64) | gap <= 2.0 |
+| Change of the gap from 10 s to 120 s of audio | | -1.18 points | <= 1.0 |
+
+One seed, one teacher, bidirectional attention only. The quality of the causal, streaming form is not measured yet. test-clean had been scored for earlier, failed attempts; all of them are recorded in the [protocol](docs/research/h5_h6_protocol.md).
+
 ## Streaming inference on a low-end GPU
 
 State is explicit, so audio of any length runs in bounded memory. The CLI limits one chunk to 16,384 samples; longer audio is several chunks with the state carried across them.
