@@ -14,8 +14,8 @@ operator on one speech model with one seed (H5, H6 below) and still open for the
 | H2 | Streaming in pieces with carried state equals one pass | proven by test | `tests/test_cpp_stream_state.py`, `tests/test_model_boundaries.py` | outputs differ beyond rounding |
 | H3 | Time is linear in sequence length | measured | `benchmarks/scaling_study.py`, log-log slope of latency vs length | slope clearly above 1 at large lengths |
 | H4 | Peak memory of the streamed path does not grow with length | measured | same script | peak memory grows with length |
-| H5 | A softmax transformer can be distilled into this operator with small quality loss on speech | measured (PASS, one seed) | `benchmarks/h5/`, `benchmarks/results/h5_h6_attempt5_20261224.json`: student 4.02 % vs teacher 3.38 % WER, gap 0.64 <= 2.0, wav2vec2-base-960h, test-clean, bidirectional operator. Attempts 1 to 3 with an earlier, defective operator did not pass and attempt 4 was never evaluated; all are in `h5_h6_protocol.md` | word error rate gap above a pre-registered bound |
-| H6 | The state size is enough for the long-range dependencies speech needs | measured (PASS, 20 inputs per length) | same file: gap 0.14 points at 10 s and -1.04 at 120 s, growth -1.18 (bound 1.0). Shows the gap does not widen up to 2 minutes; the sample is too small to claim the student is better | accuracy gap widening with length |
+| H5 | A softmax transformer can be distilled into this operator with small quality loss on speech | measured (PASS, one seed) | `benchmarks/h5/`, `benchmarks/results/h5_h6_attempt5_20261224.json`: student 4.02 % vs teacher 3.38 % WER, gap 0.64 (95 % interval over speakers 0.46 to 0.85) <= 2.0, wav2vec2-base-960h, test-clean, bidirectional operator. Attempts 1 to 3 with an earlier, defective operator did not pass and attempt 4 was never evaluated; all are in `h5_h6_protocol.md` | word error rate gap above a pre-registered bound |
+| H6 | The state size is enough for the long-range dependencies speech needs | measured (PASS) | same file: gap 0.14 points at 10 s and -1.04 at 120 s, growth -1.18 (bound 1.0), 20 inputs per length. Follow-up on all of test-clean: growth -1.41 (95 % interval -1.61 to -1.21). Inputs are joined utterances, not natural long recordings | accuracy gap widening with length |
 
 ## Mathematics
 
@@ -40,8 +40,8 @@ Prior art the work builds on and must be compared against: Katharopoulos et al. 
 
 ## Experiments still needed (each needs data or compute that is not in this repository)
 
-1. **Robustness of H5.** Attempt 5 passes with one seed and one teacher. Needed: more seeds, a
-   confidence interval on the gap, the causal operator, and an ablation separating the operator fix
+1. **Robustness of H5.** Attempt 5 passes with one seed and one teacher. Needed: more seeds
+   (the interval covers speakers only), the causal operator, and an ablation separating the operator fix
    from the larger training set, since attempt 5 changed both.
 2. **Long-context probe (H6).** Synthetic-free test on real long recordings: accuracy of
    keyword retrieval as the distance to the keyword grows.

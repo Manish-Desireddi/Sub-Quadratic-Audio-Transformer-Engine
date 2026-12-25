@@ -135,3 +135,36 @@ What this does and does not show:
 The numbers in the result files were copied from the notebook log at full precision.
 Results: `benchmarks/results/h5_h6_attempt5_20261224.json` (test-clean),
 `benchmarks/results/h5_h6_attempt5_dev_clean_20261224.json`.
+
+### Follow-up analysis of attempt 5 (method fixed 2026-12-25, before it runs)
+Not a new test: the same checkpoint is scored again to put intervals on the numbers above. The H5 and H6
+verdicts stay those of the registered run.
+
+- `benchmarks/h5/confidence.py` stores word errors per input for teacher and student on test-clean.
+- 95 % percentile bootstrap, 10,000 resamples, seed 0. Whole speakers are resampled (utterances of one
+  speaker are not independent), with the same draw for teacher, student and all lengths.
+- H6 uses every group that can be formed, not 20 per length. Groups stay inside one speaker so that
+  speakers can be resampled, so they differ from those of the registered run.
+- Reported whatever it shows. The interval covers the choice of speakers, not the training seed.
+
+#### Result of the follow-up (2026-12-25)
+Same checkpoint (sha256 `496d2032e200a97aad0073a1694bcc57fcc643a4bae02710b746517eff433af9`), 40 speakers. The utterance-level gap
+reproduces the registered run (0.641).
+
+| Quantity | Inputs | Estimate | 95 % interval | Bound |
+| :--- | :--- | :--- | :--- | :--- |
+| H5 gap, single utterances | 2,620 | 0.64 | 0.46 to 0.85 | 2.0 |
+| Gap at 10 s | 1,267 | 0.62 | 0.43 to 0.82 | |
+| Gap at 30 s | 535 | 0.52 | 0.33 to 0.71 | |
+| Gap at 60 s | 277 | 0.18 | -0.01 to 0.36 | |
+| Gap at 120 s | 128 | -0.79 | -0.98 to -0.60 | |
+| H6 growth, 10 s to 120 s | | -1.41 | -1.61 to -1.21 | 1.0 |
+
+- The student is worse than the teacher on ordinary utterances; that interval excludes zero.
+- At 120 s the student makes fewer errors than the teacher. These inputs are utterances joined together and
+  both models were trained on short clips, so this shows that the student tolerates such inputs better. It
+  is not evidence for natural long recordings.
+- The interval covers the choice of speakers only. Variation between training seeds is still unmeasured.
+
+Results: `benchmarks/results/h5_h6_attempt5_confidence_20261225.json` holds the word errors of every input.
+`python benchmarks/h5/confidence.py --analyse <file>` recomputes the table from it.

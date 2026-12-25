@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `benchmarks/h5/confidence.py`: speaker-level bootstrap intervals for H5 and H6. The H5 gap is 0.64 (95 % interval 0.46 to 0.85).
+
 ## [v1.1.0] - 2026-12-24
 
 ### Added

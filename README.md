@@ -57,7 +57,7 @@ Softmax is faster and smaller on short inputs; this layer pays off beyond roughl
 
 | | Teacher (softmax) | Student (this operator) | Bound |
 | :--- | :--- | :--- | :--- |
-| Word error rate | 3.38 % | 4.02 % (gap 0.64) | gap <= 2.0 |
+| Word error rate | 3.38 % | 4.02 % (gap 0.64, 95 % interval 0.46 to 0.85) | gap <= 2.0 |
 | Change of the gap from 10 s to 120 s of audio | | -1.18 points | <= 1.0 |
 
 One seed, one teacher, bidirectional attention only. The quality of the causal, streaming form is not measured yet. test-clean had been scored for earlier, failed attempts; all of them are recorded in the [protocol](docs/research/h5_h6_protocol.md).
